@@ -1,0 +1,67 @@
+{
+  "policy_version": "four-strategy-v1.0.0",
+  "factor_version": "four-strategy-factors-v1.0.0",
+  "effective_at": "2000-01-01T00:00:00+08:00",
+  "timezone": "Asia/Shanghai",
+  "decision_times": ["14:30", "14:35", "14:40", "14:45", "14:50"],
+  "horizons": [1, 3, 5],
+  "max_per_strategy": 5,
+  "max_candidates": 5,
+  "max_per_industry": 2,
+  "minimum_calibration_samples": 20,
+  "minimum_oos_samples": 20,
+  "oos_return_scale": 0.03,
+  "oos_weight": 0.15,
+  "risk_penalties": {"LOW": 0, "MEDIUM": 0.05, "HIGH": 0.15},
+  "risk": {
+    "turnover_window": 20, "minimum_median_turnover": 20000000,
+    "minimum_trade_age": 60, "near_limit_fraction": 0.002,
+    "max_open_gap": 0.08, "medium_gap": 0.04,
+    "consecutive_down_limits": 2
+  },
+  "indicators": {
+    "ma_short": 20, "ma_long": 60, "ma_slope_lag": 5, "atr": 14,
+    "relative_window": 20, "rsi_oversold": 6, "rsi_divergence": 14,
+    "macd": [12, 26, 9], "kdj": [9, 3, 3], "bollinger": [20, 2],
+    "local_high_bars": 3, "activity_bars": 4,
+    "activity_improves": 1.05, "selloff_activity": 1.4, "selloff_return": -0.005
+  },
+  "market": {
+    "panic_return": -0.025, "panic_breadth": 0.20, "bear_breadth": 0.45,
+    "bull_breadth": 0.52, "recovery_return": 0.006,
+    "minimum_regime_return": 0.003,
+    "routes": {
+      "BULL": {"TR": ["NORMAL", 1.0], "BR": ["NORMAL", 1.0], "OR": ["NORMAL", 0.85], "DV": ["NORMAL", 1.0]},
+      "SIDEWAYS": {"TR": ["STRICT", 0.95], "BR": ["SELECTIVE", 0.9], "OR": ["NORMAL", 1.0], "DV": ["NORMAL", 1.0]},
+      "BEAR": {"TR": ["STRICT", 0.80], "BR": ["STRICT", 0.80], "OR": ["OBSERVE", 0], "DV": ["OBSERVE", 0]},
+      "PANIC": {"TR": ["PAUSED", 0], "BR": ["PAUSED", 0], "OR": ["STRICT", 0.85], "DV": ["STRICT", 0.85]},
+      "RECOVERY": {"TR": ["NORMAL", 1.0], "BR": ["SELECTIVE", 0.93], "OR": ["NORMAL", 1.0], "DV": ["NORMAL", 1.0]}
+    }
+  },
+  "strategies": {
+    "TR": {
+      "enabled": true, "version": "TR-v1.0.0",
+      "dependencies": ["daily", "5m", "15m", "quote", "market", "industry"],
+      "conditions": {"swing_window": 10, "depth": [0.5, 2.0], "ideal_depth": 1.25, "industry_floor": -0.01, "strict_industry_floor": 0, "strict_relative_strength": 0.015, "relative_scale": 0.08, "late_relative_scale": 0.015},
+      "weights": {"relative_strength": 0.35, "late_relative_strength": 0.35, "pullback_quality": 0.30}
+    },
+    "BR": {
+      "enabled": true, "version": "BR-v1.0.0",
+      "dependencies": ["daily", "5m", "quote", "market", "industry"],
+      "conditions": {"window": 20, "reference_window": 120, "maximum_width_percentile": 0.40, "strict_width_percentile": 0.25, "maximum_distance": 1.0, "ideal_distance": [0.1, 0.6], "maximum_platform_drift_atr": 2.0, "strict_activity": 1.25, "activity_scale": 2.0, "industry_scale": 0.03},
+      "weights": {"compression": 0.30, "breakout_quality": 0.30, "trade_activity": 0.25, "industry_strength": 0.15}
+    },
+    "OR": {
+      "enabled": true, "version": "OR-v1.0.0",
+      "dependencies": ["daily", "5m", "15m", "quote", "market", "industry", "risk_events"],
+      "conditions": {"loss_3d": -0.08, "loss_5d": -0.12, "loss_atr": 2.5, "bias": -0.05, "deep_bias": -0.08, "extreme_bias": -0.10, "rsi_ceiling": 35, "panic_turnover": 1.5, "volume_decay": 0.7, "wick_fraction": 0.4, "industry_panic_return": -0.025, "minimum_exhaustion_evidence": 1, "minimum_confirmations": 2, "strict_confirmations": 3, "acceleration_return": -0.025, "obv_window": 10},
+      "weights": {"selloff": 0.20, "bias": 0.15, "oversold": 0.10, "exhaustion": 0.25, "late_reversal": 0.30}
+    },
+    "DV": {
+      "enabled": true, "version": "DV-v1.0.0",
+      "dependencies": ["daily", "60m", "15m", "5m", "quote", "market", "industry"],
+      "conditions": {"left": 5, "right": 3, "maximum_age": {"daily": 10, "60m": 20}, "maximum_separation": {"daily": 60, "60m": 80}, "minimum_separation": 5, "minimum_price_indicators": 2, "bearish_ma_slope_atr": -0.25, "invalidation_buffer_atr": 0.10, "obv_scale": 3.0, "momentum_ema": 3},
+      "weights": {"price_divergence": 0.30, "volume_divergence": 0.25, "resonance": 0.20, "late_reversal": 0.25}
+    }
+  }
+}

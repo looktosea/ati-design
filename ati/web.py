@@ -53,9 +53,17 @@ def read_dashboard(database_url, signal_id=None):
         universe = {r[0] for r in store.conn.execute('SELECT security_id FROM security_master_snapshot WHERE valid_from=?', (master_time,))}
         quotes = {r[0] for r in store.conn.execute('SELECT security_id FROM quote_snapshot WHERE event_time=?', (quote_time,))}
         quality['quote_universe_coverage'] = len(universe & quotes)/len(universe) if universe else None
+        picker_publications = []
+        try:
+            picker_publications = [dict(r) for r in store.conn.execute(
+                'SELECT publication_id,data_snapshot_id,decision_cutoff,published_at,mode,status,payload_json FROM picker_publication ORDER BY decision_cutoff DESC LIMIT 100')]
+            for row in picker_publications:
+                row['payload'] = json.loads(row.pop('payload_json'))
+        except sqlite3.Error:
+            pass
         # Keep the dashboard response bounded; the report still exposes the total count.
         return {'mode':'local', 'status':'READY', 'signals':signals, 'signal_limit':100,
-                'report':report if 'signal' in report else None, 'quality':quality,
+                'report':report if 'signal' in report else None, 'picker_publications':picker_publications, 'quality':quality,
                 'loaded_at':datetime.now(timezone.utc).isoformat()}
     finally:
         store.close()

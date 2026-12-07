@@ -6,6 +6,9 @@ from .db.store import Store
 def main(argv=None):
     p=argparse.ArgumentParser(prog="ati"); sub=p.add_subparsers(dest="command",required=True)
     sub.add_parser("migrate"); sub.add_parser("foundation"); sub.add_parser("l1"); sub.add_parser("demo")
+    rr=sub.add_parser("run"); rr.add_argument("--cutoff", required=True); rr.add_argument("--mode", default="REPLAY")
+    rv=sub.add_parser("review"); rv.add_argument("--review-id", required=True); rv.add_argument("--reviewer", required=True); rv.add_argument("--decision", required=True); rv.add_argument("--publication-id"); rv.add_argument("--security-id"); rv.add_argument("--note")
+    ap=sub.add_parser("approve-policy"); ap.add_argument("--policy-id", required=True); ap.add_argument("--reviewer", required=True); ap.add_argument("--note", default="")
     hp = sub.add_parser("history"); hp.add_argument("--codes", required=True, help="comma-separated thscode values; max 10 per request")
     hp.add_argument("--start"); hp.add_argument("--end")
     ip = sub.add_parser("index-catalog"); ip.add_argument("--kind", default="industry")
@@ -33,7 +36,19 @@ def main(argv=None):
             return 2
     try:
         settings=load_settings(); store=Store(settings.database_url)
+        # New commands are safe on a fresh checkout and keep migrations idempotent.
+        store.migrate()
         if args.command == "migrate": store.migrate(); print(json.dumps({"status":"ok","database":settings.database_url}))
+        elif args.command == "run":
+            from .picker import run_picker
+            from .workbench import record_run
+            result=run_picker(store,args.cutoff,mode=args.mode); run_id=record_run(store,result,decision_cutoff=args.cutoff,mode=args.mode); print(json.dumps({"run_id":run_id,"result":result},ensure_ascii=False))
+        elif args.command == "review":
+            from .workbench import record_review
+            record_review(store,review_id=args.review_id,reviewer=args.reviewer,decision=args.decision,publication_id=args.publication_id,security_id=args.security_id,note=args.note); print(json.dumps({"status":"RECORDED"},ensure_ascii=False))
+        elif args.command == "approve-policy":
+            from .workbench import approve_policy
+            n=approve_policy(store,args.policy_id,args.reviewer,args.note); print(json.dumps({"status":"APPROVED" if n else "NOT_FOUND_OR_ALREADY_FINAL","updated":n},ensure_ascii=False))
         elif args.command == "demo":
             from .demo import run_demo
             print(json.dumps(run_demo(),ensure_ascii=False))

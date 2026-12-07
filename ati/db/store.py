@@ -218,3 +218,16 @@ def _exchange(ticker):
 def _is_st(name):
     if name is None: return None
     return bool(re.match(r"\s*\*?ST", str(name), re.I))
+
+# Picker v1 append-only persistence helpers
+def _picker_insert_bar(self, row):
+ self.conn.execute("INSERT OR IGNORE INTO picker_bar(security_id,timeframe,bar_start,bar_end,event_time,received_at,decision_cutoff,source,is_complete,price_basis,payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)", (row['security_id'],row['timeframe'],row['bar_start'],row.get('bar_end'),row['event_time'],row['received_at'],row.get('decision_cutoff',row['event_time']),row['source'],int(bool(row.get('is_complete'))),row.get('price_basis','RAW'),json.dumps(row,ensure_ascii=False))); self.conn.commit()
+Store.insert_picker_bar=_picker_insert_bar
+
+def _picker_save_snapshot(self, snapshot):
+ self.conn.execute("INSERT OR IGNORE INTO picker_data_snapshot VALUES (?,?,?,?,?,?,?,?,?)", (snapshot['data_snapshot_id'],snapshot['decision_cutoff'],snapshot.get('mode','REPLAY'),snapshot.get('scope_id'),snapshot.get('quality',{}).get('status','BLOCKED'),json.dumps(snapshot.get('quality',{}).get('reasons',[])),json.dumps(snapshot.get('source_batch_ids',[])),datetime.now(timezone.utc).isoformat(),json.dumps(snapshot,ensure_ascii=False))); self.conn.commit(); return snapshot['data_snapshot_id']
+Store.save_picker_snapshot=_picker_save_snapshot
+
+def _picker_publish(self, publication):
+ self.conn.execute("INSERT OR IGNORE INTO picker_publication VALUES (?,?,?,?,?,?,?,?)", (publication['publication_id'],publication['data_snapshot_id'],publication['decision_cutoff'],publication['published_at'],publication.get('mode','REPLAY'),publication.get('status','VALID'),json.dumps(publication,ensure_ascii=False),datetime.now(timezone.utc).isoformat())); self.conn.commit(); return publication['publication_id']
+Store.publish_picker=_picker_publish
