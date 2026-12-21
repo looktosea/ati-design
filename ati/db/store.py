@@ -11,13 +11,40 @@ class Store:
         self.conn = sqlite3.connect(self.path); self.conn.row_factory = sqlite3.Row; self.conn.execute("PRAGMA foreign_keys=ON")
     def close(self): self.conn.close()
     def migrate(self, directory="migrations"):
-        self.conn.execute("CREATE TABLE IF NOT EXISTS schema_migration (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
-        done = {r[0] for r in self.conn.execute("SELECT version FROM schema_migration")}
-        for path in sorted(Path(directory).glob("*.sql")):
-            if path.name in done: continue
-            script = path.read_text(); self.conn.executescript(script)
-            self.conn.execute("INSERT OR IGNORE INTO schema_migration VALUES (?,?)", (path.name, datetime.now(timezone.utc).isoformat()))
         self.conn.commit()
+        self.conn.execute("CREATE TABLE IF NOT EXISTS schema_migration (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
+        for path in sorted(Path(directory).glob("*.sql")):
+            applied = "SELECT 1 FROM schema_migration WHERE version = ?"
+            if self.conn.execute(applied, (path.name,)).fetchone():
+                continue
+            script = path.read_text(encoding="utf-8")
+            with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                if self.conn.execute(applied, (path.name,)).fetchone():
+                    continue
+                self._execute_migration(script)
+                self.conn.execute("INSERT INTO schema_migration VALUES (?, ?)",
+                                  (path.name, datetime.now(timezone.utc).isoformat()))
+
+    def _execute_migration(self, script):
+        # executescript() implicitly commits an open transaction. Let SQLite find
+        # complete statements so trigger bodies and string literals stay intact.
+        start = 0
+        for end, character in enumerate(script, 1):
+            if character != ";":
+                continue
+            statement = script[start:end]
+            if sqlite3.complete_statement(statement):
+                self._execute_migration_statement(statement)
+                start = end
+        if script[start:].strip():
+            self._execute_migration_statement(script[start:])
+
+    def _execute_migration_statement(self, statement):
+        keyword = re.match(r"(?:\s|;|--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)*(\w+)", statement)
+        if keyword and keyword[1].upper() in {"BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"}:
+            raise sqlite3.OperationalError("Migration files cannot manage their own transaction")
+        self.conn.execute(statement)
     def begin_job(self, job_name, idempotency_key):
         existing = self.conn.execute("select job_run_id,status from job_run where idempotency_key=?", (idempotency_key,)).fetchone()
         if existing and existing[1] in {"SUCCESS", "SKIPPED", "VALID", "NO_CANDIDATE", "BLOCKED"}: return existing[0], False

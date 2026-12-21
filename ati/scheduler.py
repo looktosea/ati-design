@@ -1,47 +1,89 @@
-"""Five-cutoff scheduler with calendar and business-key idempotency."""
+"""Capture actual observations before each cutoff and run the four-strategy picker."""
 from __future__ import annotations
-from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
-from .adapters.fuyao import FuyaoClient, _items
-from .db.store import Store
-from .l1 import run_l1
-from .quality.gate import evaluate_snapshot
+
+from datetime import datetime, time, timedelta, timezone
+
+from .data.asof import timestamp
+from .data.intraday_collector import collect_intraday
+from .picker import run_picker
+
 
 def due_cutoffs(settings, now=None):
     now = now or datetime.now(timezone.utc)
     local = now.astimezone(settings.timezone)
-    return [datetime.combine(local.date(), t, settings.timezone) for t in settings.signal_times if t <= local.timetz().replace(tzinfo=None)]
+    return [datetime.combine(local.date(), t, settings.timezone)
+            for t in settings.signal_times if t <= local.timetz().replace(tzinfo=None)]
+
 
 def _calendar_is_open(store, trade_date):
-    row=store.conn.execute("select is_trading_day from trading_calendar where trade_date=?",(trade_date,)).fetchone()
+    row = store.conn.execute("SELECT is_trading_day FROM trading_calendar WHERE trade_date=?", (trade_date,)).fetchone()
     return bool(row and row[0])
 
+
 def cutoff_timing(cutoff_local, now_local, max_backfill_minutes):
-    late_seconds=max(0, (now_local-cutoff_local).total_seconds())
-    timing_status="ON_TIME" if late_seconds == 0 else ("LATE" if late_seconds <= max_backfill_minutes*60 else "MISSED")
+    late_seconds = max(0, (now_local - cutoff_local).total_seconds())
+    timing_status = "ON_TIME" if late_seconds == 0 else ("LATE" if late_seconds <= max_backfill_minutes * 60 else "MISSED")
     return timing_status, late_seconds
 
+
+def _capture_slot(local):
+    start = datetime.combine(local.date(), time(14), local.tzinfo)
+    offset = int((local - start).total_seconds() // 60)
+    if offset == 0:
+        return start
+    if offset in range(4, 50, 5):
+        return start + timedelta(minutes=offset + 1)
+    return None
+
+
+def _previous_job(store, key):
+    return store.conn.execute("SELECT job_run_id, status FROM job_run WHERE idempotency_key=?", (key,)).fetchone()
+
+
 def run_due(settings, store, now=None):
-    """Run all configured cutoffs that have passed, skipping existing signals."""
-    now=now or datetime.now(timezone.utc); local=now.astimezone(settings.timezone); results=[]
-    for cutoff_local in due_cutoffs(settings,now):
-        trade_date=cutoff_local.date().isoformat(); cutoff=cutoff_local.astimezone(timezone.utc).isoformat(); key=f"signal:{trade_date}:{cutoff}:{settings.max_candidates}"
-        job_id,should_run=store.begin_job("scheduled_signal",key)
-        if not should_run: results.append({"status":"SKIPPED","job_run_id":job_id,"trade_date":trade_date,"cutoff":cutoff}); continue
+    """The systemd timer calls this once per minute. Past captures keep their original receipt."""
+    actual_now = datetime.now(timezone.utc)
+    now = timestamp(now) if now is not None else actual_now
+    local = now.astimezone(settings.timezone)
+    trade_date = local.date().isoformat()
+    results = []
+    open_day = _calendar_is_open(store, trade_date)
+    slot = _capture_slot(local)
+    # A replay or delayed timer invocation cannot request an old observation from a live endpoint.
+    if open_day and slot and abs(actual_now - now) < timedelta(seconds=60):
+        key = f"picker-capture:{timestamp(slot).isoformat()}"
+        if not _previous_job(store, key):
+            job_id, _ = store.begin_job("picker_capture", key)
+            try:
+                collection = collect_intraday(settings, store, slot)
+            except Exception as exc:
+                collection = {"status": "FAILED", "error_code": type(exc).__name__}
+            store.finish_job(job_id, collection["status"], collection)
+            results.append({**collection, "job_run_id": job_id, "job": "picker_capture"})
+
+    if not open_day:
+        return results
+    for cutoff_local in due_cutoffs(settings, now):
+        cutoff = timestamp(cutoff_local).isoformat()
+        key = f"picker-signal:{cutoff}"
+        previous = _previous_job(store, key)
+        if previous and previous["status"] != "FAILED":
+            continue
         timing_status, late_seconds = cutoff_timing(cutoff_local, local, settings.max_backfill_minutes)
+        job_id, maybe_run = store.begin_job("scheduled_picker", key)
+        if not maybe_run:
+            continue
+        result = {"job_run_id": job_id, "trade_date": trade_date, "cutoff": cutoff,
+                  "timing_status": timing_status, "late_seconds": late_seconds}
         if timing_status == "MISSED":
-            result={"status":"MISSED","timing_status":timing_status,"job_run_id":job_id,"trade_date":trade_date,"cutoff":cutoff,"late_seconds":late_seconds,"reason":"MAX_BACKFILL_WINDOW_EXCEEDED"}
-            store.finish_job(job_id,"MISSED",result); results.append(result); continue
-        if not _calendar_is_open(store,trade_date):
-            result={"status":"BLOCKED","job_run_id":job_id,"trade_date":trade_date,"cutoff":cutoff,"reason":"NON_TRADING_DAY_OR_CALENDAR_MISSING"}; store.finish_job(job_id,"BLOCKED",result); results.append(result); continue
-        try:
-            client=FuyaoClient(settings); pages=client.market_snapshot_all(); rows=[]; batch_ids=[]; gates=[]; timestamps=[]; received=[]
-            for envelope,batch in pages:
-                page_rows=_items(envelope.data); rows.extend(page_rows); canonical_id=store.insert_source_batch(batch,{"rows":len(page_rows),"cutoff":cutoff,"snapshot_page":len(batch_ids)}); batch_ids.append(canonical_id); received.append(batch.received_at); timestamps.append(batch.source_timestamp); gates.append(evaluate_snapshot(page_rows,source_timestamp=batch.source_timestamp,received_at=batch.received_at,expected_min=1))
-            asof=max((x for x in timestamps if x),default=max(received).isoformat() if received else None); quality="BLOCKED" if any(g.status != "VALID" for g in gates) else "VALID"
-            for (envelope,batch),canonical_id in zip(pages,batch_ids): store.insert_snapshot_rows(_items(envelope.data),canonical_id,asof.isoformat() if hasattr(asof,"isoformat") else asof)
-            signal=run_l1(store,trade_date=trade_date,decision_cutoff=cutoff,max_candidates=settings.max_candidates,snapshot_status=quality,horizons=(settings.primary_horizon,)+settings.aux_horizons)
-            status=signal["signal"]["data_status"]; store.finish_job(job_id,status,{"quality":quality,"timing_status":timing_status,"late_seconds":late_seconds,"rows":len(rows),"pages":len(pages),"signal_id":signal["signal"]["signal_id"]}); results.append({"status":status,"timing_status":timing_status,"late_seconds":late_seconds,"job_run_id":job_id,"signal_id":signal["signal"]["signal_id"],"candidates":len(signal["candidates"])})
-        except Exception as exc:
-            store.finish_job(job_id,"FAILED",{},type(exc).__name__,"scheduled signal failed"); results.append({"status":"FAILED","job_run_id":job_id,"error_code":type(exc).__name__})
+            result.update(status="MISSED", reason="MAX_BACKFILL_WINDOW_EXCEEDED")
+        else:
+            try:
+                publication = run_picker(store, cutoff, mode="LIVE")
+                result.update(status=publication["status"], publication_id=publication["publication_id"],
+                              candidates=len(publication["candidates"]), quality=publication["quality"])
+            except Exception as exc:
+                result.update(status="FAILED", error_code=type(exc).__name__)
+        store.finish_job(job_id, result["status"], result)
+        results.append(result)
     return results

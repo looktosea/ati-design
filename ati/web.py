@@ -4,15 +4,13 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from .config import load_settings
-from .db.store import Store
-from .quality.report import build_report
-from .report import signal_report
 
 ASSETS = Path(__file__).with_name('ui')
 
@@ -27,53 +25,70 @@ def _finite(value):
     return value
 
 
-def read_dashboard(database_url, signal_id=None):
-    """One SQLite read transaction; never initialize/migrate a customer's database."""
-    if not database_url.startswith('sqlite:///'):
-        raise ValueError('only sqlite:/// URLs are supported')
+def _empty_dashboard():
+    return {
+        "cutoff": None,
+        "status": "NO_RUN",
+        "strategies": {
+            strategy: {"status": "NO_RUN", "candidates": []}
+            for strategy in ("TR", "BR", "OR", "DV")
+        },
+        "watchlist": [],
+    }
+
+
+def read_dashboard(database_url, *, as_of=None):
+    """Read one database snapshot without initializing or migrating it."""
+    from .watchlist import dashboard_data
+
+    if not database_url.startswith("sqlite:///"):
+        raise ValueError("only sqlite:/// URLs are supported")
     path = Path(database_url[10:]).resolve()
     if not path.is_file():
-        return {'mode':'local', 'status':'NOT_INITIALIZED', 'message':'尚未初始化数据，请先运行 python3 -m ati migrate。', 'signals':[], 'report':None}
-    store = Store.__new__(Store)
-    store.conn = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=3)
-    store.conn.row_factory = sqlite3.Row
+        return {"mode": "local", **_empty_dashboard()}
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)
+    conn.row_factory = sqlite3.Row
     try:
-        store.conn.execute('PRAGMA query_only=ON')
-        store.conn.execute('BEGIN')
-        signals = [dict(r) for r in store.conn.execute(
-            'SELECT signal_id,trade_date,decision_cutoff,data_status FROM signal_snapshot ORDER BY decision_cutoff DESC LIMIT 100')]
-        report = signal_report(store, signal_id or (signals[0]['signal_id'] if signals else None), rejection_limit=500, include_factor_sample=False)
-        if signal_id and report.get('status') == 'MISSING':
-            raise LookupError('未找到这条信号，请刷新列表。')
-        quality = build_report(store)
-        # The legacy coverage metric measures identity matching. Present actual
-        # quote coverage separately so a one-stock snapshot cannot appear complete.
-        master_time = store.conn.execute('SELECT max(valid_from) FROM security_master_snapshot').fetchone()[0]
-        quote_time = store.conn.execute('SELECT max(event_time) FROM quote_snapshot').fetchone()[0]
-        universe = {r[0] for r in store.conn.execute('SELECT security_id FROM security_master_snapshot WHERE valid_from=?', (master_time,))}
-        quotes = {r[0] for r in store.conn.execute('SELECT security_id FROM quote_snapshot WHERE event_time=?', (quote_time,))}
-        quality['quote_universe_coverage'] = len(universe & quotes)/len(universe) if universe else None
-        picker_publications = []
-        try:
-            picker_publications = [dict(r) for r in store.conn.execute(
-                'SELECT publication_id,data_snapshot_id,decision_cutoff,published_at,mode,status,payload_json FROM picker_publication ORDER BY decision_cutoff DESC LIMIT 100')]
-            for row in picker_publications:
-                row['payload'] = json.loads(row.pop('payload_json'))
-        except sqlite3.Error:
-            pass
-        # Keep the dashboard response bounded; the report still exposes the total count.
-        return {'mode':'local', 'status':'READY', 'signals':signals, 'signal_limit':100,
-                'report':report if 'signal' in report else None, 'picker_publications':picker_publications, 'quality':quality,
-                'loaded_at':datetime.now(timezone.utc).isoformat()}
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        return {"mode": "local", **dashboard_data(conn, as_of=as_of)}
     finally:
-        store.close()
+        conn.close()
 
 
 def demo_dashboard():
-    from .demo import run_demo
-    report = run_demo(detailed=True)
-    return {'mode':'demo', 'status':'READY', 'signals':[report['signal']], 'report':report,
-            'quality':None, 'loaded_at':datetime.now(timezone.utc).isoformat()}
+    """Illustrative results independent of the user's database."""
+    from .watchlist import OBSERVATION_PERIOD
+
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    values = {
+        "TR": {"status": "VALID", "candidates": [
+            {"name": "示例证券 A", "security_id": "DEMO-A", "reason": "回调后重新站上成交均价"},
+            {"name": "示例证券 B", "security_id": "DEMO-B", "reason": "趋势向上，尾盘相对强度转正"},
+        ]},
+        "BR": {"status": "VALID", "candidates": [
+            {"name": "示例证券 A", "security_id": "DEMO-A", "reason": "突破前 20 个交易日高点"},
+        ]},
+        "OR": {"status": "NO_CANDIDATE", "candidates": []},
+        "DV": {"status": "BLOCKED", "candidates": []},
+    }
+    observed = [
+        {"name": "示例证券 A", "security_id": "DEMO-A", "strategy_ids": ["TR", "BR"]},
+        {"name": "示例证券 B", "security_id": "DEMO-B", "strategy_ids": ["TR"]},
+        {"name": "示例证券 C", "security_id": "DEMO-C", "strategy_ids": ["OR", "DV"]},
+    ]
+    return {
+        "mode": "demo",
+        "status": "VALID",
+        "cutoff": f"{today}T14:50:00+08:00",
+        "strategies": values,
+        "watchlist": [
+            {**row, "first_seen": str(today - timedelta(days=index * 2)),
+             "last_seen": str(today - timedelta(days=index)),
+             "expires_on": str(today - timedelta(days=index * 2) + OBSERVATION_PERIOD)}
+            for index, row in enumerate(observed)
+        ],
+    }
 
 
 def make_handler(database_url=None, demo_payload=None):
@@ -102,17 +117,9 @@ def make_handler(database_url=None, demo_payload=None):
                 name, mime = assets[parsed.path]
                 self._send(200, (ASSETS / name).read_bytes(), mime + '; charset=utf-8')
             elif parsed.path == '/api/dashboard':
-                signal_id = parse_qs(parsed.query).get('signal_id', [None])[0]
                 try:
-                    if demo_payload is not None:
-                        if signal_id and signal_id != demo_payload['report']['signal']['signal_id']:
-                            raise LookupError('未找到这条演示信号。')
-                        payload = demo_payload
-                    else:
-                        payload = read_dashboard(database_url, signal_id)
+                    payload = demo_payload if demo_payload is not None else read_dashboard(database_url)
                     self._json(200, payload)
-                except LookupError as exc:
-                    self._json(404, {'message':str(exc)})
                 except (sqlite3.Error, ValueError):
                     self._json(503, {'message':'暂时无法读取数据。请确认数据库已完成迁移，或稍后重试。'})
             else:

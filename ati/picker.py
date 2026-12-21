@@ -1,16 +1,97 @@
-import hashlib,json
-from datetime import datetime,timezone
-from .data.quality import assess_snapshot
+"""Four-strategy publish and replay entry points."""
+import hashlib
+import json
+from datetime import datetime, timezone
 
-def run_picker(store, decision_cutoff, *, mode='REPLAY', scope_id=None, config=None, calibration=(), experiments=None, snapshot=None):
- from ati.strategies import run_strategies
- snap=snapshot or {'decision_cutoff':decision_cutoff,'mode':mode,'scope_id':scope_id,'securities':[]}
- snap['decision_cutoff']=decision_cutoff; snap.setdefault('quality',assess_snapshot(snap.get('securities',[])))
- snap.setdefault('data_snapshot_id','snap-'+hashlib.sha256(json.dumps(snap,sort_keys=True,default=str).encode()).hexdigest()[:16]); store.save_picker_snapshot(snap)
- if snap['quality']['status']!='VALID': result={'status':'BLOCKED','candidates':[],'quality':snap['quality']}
- else: result=run_strategies(snap,config,calibration=calibration,experiments=experiments)
- pid='pub-'+hashlib.sha256((snap['data_snapshot_id']+decision_cutoff+mode).encode()).hexdigest()[:16]; pub={'publication_id':pid,'data_snapshot_id':snap['data_snapshot_id'],'decision_cutoff':decision_cutoff,'published_at':decision_cutoff if mode=='REPLAY' else datetime.now(timezone.utc).isoformat(),'mode':mode,'status':result.get('status','VALID'),'candidates':result.get('candidates',[]),'quality':snap['quality']}; store.publish_picker(pub); return pub
+from .data.asof import SHANGHAI, timestamp
+from .data.snapshot import build_snapshot
+from .strategies import load_config, run_strategies, validate_config
+from .watchlist import save_run
 
-def list_publications(store, limit=50): return [dict(r) for r in store.conn.execute('SELECT * FROM picker_publication ORDER BY created_at DESC LIMIT ?', (limit,))]
+
+def _source_manifest(conn, snapshot):
+    cutoff = snapshot["decision_cutoff"]
+    counts = {}
+    for table in ("picker_bar", "picker_identity", "picker_quote"):
+        counts[table] = [list(row) for row in conn.execute(f"""
+            SELECT source, COUNT(*), MAX(received_at)
+            FROM {table} WHERE received_at <= ? AND event_time <= ?
+            {"AND decision_cutoff <= ?" if table == "picker_bar" else ""}
+            GROUP BY source ORDER BY source
+        """, (cutoff,) * (3 if table == "picker_bar" else 2))]
+    return {"cutoff": cutoff, "scope": snapshot["scope_id"], "quality": snapshot["quality"],
+            "source_batch_ids": snapshot["source_batch_ids"], "external_input_counts": counts}
+
+
+def run_picker(store, decision_cutoff, *, mode="REPLAY", scope_id=None, config=None,
+               calibration=(), experiments=None):
+    """Evaluate the data visible by the requested cutoff and persist a compact publication."""
+    cutoff = timestamp(decision_cutoff)
+    if mode not in ("LIVE", "REPLAY"):
+        raise ValueError("mode must be LIVE or REPLAY")
+    if mode == "LIVE" and cutoff > datetime.now(timezone.utc):
+        raise ValueError("LIVE cutoff must have passed")
+    if scope_id is not None and not scope_id.strip():
+        raise ValueError("scope cannot be empty")
+    if mode == "LIVE" and scope_id not in (None, "ALL_A_SHARES"):
+        raise ValueError("LIVE requires the verified full A-share universe")
+    key = cutoff.isoformat(timespec="microseconds")
+    old = store.conn.execute(
+        "SELECT payload_json FROM recommendation_run WHERE mode = ? AND decision_cutoff = ?", (mode, key)
+    ).fetchone()
+    if old:
+        publication = json.loads(old["payload_json"])
+        if publication.get("scope_id", "ALL_A_SHARES") != (scope_id or "ALL_A_SHARES"):
+            raise ValueError("cutoff already published for another scope")
+        return publication
+    nested = store.conn.in_transaction
+    if not nested:
+        store.conn.execute("BEGIN")
+    try:
+        publication = _evaluate(store, cutoff, mode, scope_id, config, calibration, experiments)
+    except BaseException:
+        if not nested:
+            store.conn.rollback()
+        raise
+    if not nested:
+        store.conn.commit()
+    return publication
+
+
+def _evaluate(store, cutoff, mode, scope_id, config, calibration, experiments):
+    policy = load_config() if config is None else config
+    validate_config(policy)
+    snapshot = build_snapshot(store, cutoff, mode=mode, scope_id=scope_id)
+    if mode == "LIVE":
+        local = cutoff.astimezone(SHANGHAI)
+        if local.strftime("%H:%M") not in policy["decision_times"] or local.second or local.microsecond:
+            snapshot["quality"]["status"] = "BLOCKED"
+            snapshot["quality"]["reasons"].append("OUTSIDE_DECISION_TIMES")
+    manifest = _source_manifest(store.conn, snapshot)
+    manifest_json = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    snapshot["data_snapshot_id"] = "snap-" + hashlib.sha256(manifest_json.encode()).hexdigest()
+    # Bypass security assessment only when upstream data quality has already blocked the run.
+    if snapshot["quality"]["status"] != "VALID":
+        snapshot["securities"] = ()
+    result = run_strategies(snapshot, policy, calibration=calibration, experiments=experiments)
+    result.update({"quality": snapshot["quality"], "scope_id": snapshot["scope_id"],
+                   "data_snapshot_id": snapshot["data_snapshot_id"]})
+    store.conn.execute("""
+       INSERT OR IGNORE INTO picker_data_snapshot VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (snapshot["data_snapshot_id"], cutoff.isoformat(), mode, snapshot["scope_id"],
+          snapshot["quality"]["status"], json.dumps(snapshot["quality"]["reasons"]),
+          json.dumps(snapshot["source_batch_ids"]), datetime.now(timezone.utc).isoformat(),
+          json.dumps({"quality": snapshot["quality"], "external_input_counts": manifest["external_input_counts"]})))
+    return save_run(store.conn, result, decision_cutoff=cutoff, mode=mode)
+
+
+def list_publications(store, limit=50):
+    rows = store.conn.execute("SELECT payload_json FROM recommendation_run ORDER BY decision_cutoff DESC LIMIT ?", (limit,))
+    return [json.loads(row["payload_json"]) for row in rows]
+
+
 def get_publication(store, publication_id):
- r=store.conn.execute('SELECT * FROM picker_publication WHERE publication_id=?',(publication_id,)).fetchone(); return json.loads(r['payload_json']) if r else None
+    row = store.conn.execute("SELECT payload_json FROM recommendation_run WHERE publication_id=?", (publication_id,)).fetchone()
+    if row is None:
+        row = store.conn.execute("SELECT payload_json FROM picker_publication WHERE publication_id=?", (publication_id,)).fetchone()
+    return json.loads(row["payload_json"]) if row is not None else None

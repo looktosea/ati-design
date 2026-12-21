@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 from ati.adapters.fuyao import parse_response
 from ati.config import load_settings
@@ -44,7 +45,10 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(compute_limit_factor({'up_count':5,'down_count':2,'eligible_count':100},'2026-01-20T00:00:00+00:00')['validity'],'VALID')
         self.assertEqual(compute_limit_factor({'limit_up_stock_count':37,'touched_limit_up_stock_count':56,'open_stock_count':19},'2026-01-20T00:00:00+00:00')['validity'],'VALID')
     def test_migration_and_quality(self):
-        s=self.store(); s.migrate(MIGRATIONS); self.assertEqual(s.conn.execute('select count(*) from schema_migration').fetchone()[0],7)
+        s = self.store()
+        s.migrate(MIGRATIONS)
+        applied = [row[0] for row in s.conn.execute('SELECT version FROM schema_migration ORDER BY version')]
+        self.assertEqual(applied, sorted(path.name for path in Path(MIGRATIONS).glob('*.sql')))
         self.assertEqual(build_report(s)['status'],'BLOCKED'); s.close()
 
     def test_signal_rerun_refreshes_status_and_candidates(self):

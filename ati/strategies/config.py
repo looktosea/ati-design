@@ -32,8 +32,7 @@ def validate_config(policy: dict) -> None:
             raise ValueError(f"{strategy_id} score weights must be positive and sum to one")
         if not strategy["version"]:
             raise ValueError(f"{strategy_id} requires a strategy version")
-    for key, maximum in (("max_candidates", 5), ("max_per_strategy", 5), ("max_per_industry", 2)):
-        if not 0 <= policy[key] <= maximum:
-            raise ValueError(f"{key} must be between zero and {maximum}")
+    if not 0 <= policy["max_per_strategy"] <= 3:
+        raise ValueError("max_per_strategy must be between zero and three")
     if policy["minimum_calibration_samples"] < 1 or policy["minimum_oos_samples"] < 1:
         raise ValueError("historical minimum sample sizes must be positive")

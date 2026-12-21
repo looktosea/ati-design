@@ -6,7 +6,15 @@ from .db.store import Store
 def main(argv=None):
     p=argparse.ArgumentParser(prog="ati"); sub=p.add_subparsers(dest="command",required=True)
     sub.add_parser("migrate"); sub.add_parser("foundation"); sub.add_parser("l1"); sub.add_parser("demo")
-    rr=sub.add_parser("run"); rr.add_argument("--cutoff", required=True); rr.add_argument("--mode", default="REPLAY")
+    rr = sub.add_parser("run", aliases=["picker-run"])
+    rr.add_argument("--cutoff", required=True)
+    rr.add_argument("--mode", choices=("LIVE", "REPLAY"), default="REPLAY")
+    rr.add_argument("--scope", help="named research universe for REPLAY")
+    ingest = sub.add_parser("picker-ingest", help="import verified market observations from JSONL")
+    ingest.add_argument("path")
+    capture = sub.add_parser("picker-collect", help="capture current market observations")
+    capture.add_argument("--at", required=True, help="scheduled ISO timestamp with UTC offset")
+    capture.add_argument("--index-ids", help="comma-separated index identifiers")
     rv=sub.add_parser("review"); rv.add_argument("--review-id", required=True); rv.add_argument("--reviewer", required=True); rv.add_argument("--decision", required=True); rv.add_argument("--publication-id"); rv.add_argument("--security-id"); rv.add_argument("--note")
     ap=sub.add_parser("approve-policy"); ap.add_argument("--policy-id", required=True); ap.add_argument("--reviewer", required=True); ap.add_argument("--note", default="")
     hp = sub.add_parser("history"); hp.add_argument("--codes", required=True, help="comma-separated thscode values; max 10 per request")
@@ -39,10 +47,17 @@ def main(argv=None):
         # New commands are safe on a fresh checkout and keep migrations idempotent.
         store.migrate()
         if args.command == "migrate": store.migrate(); print(json.dumps({"status":"ok","database":settings.database_url}))
-        elif args.command == "run":
+        elif args.command in {"run", "picker-run"}:
             from .picker import run_picker
-            from .workbench import record_run
-            result=run_picker(store,args.cutoff,mode=args.mode); run_id=record_run(store,result,decision_cutoff=args.cutoff,mode=args.mode); print(json.dumps({"run_id":run_id,"result":result},ensure_ascii=False))
+            result = run_picker(store, args.cutoff, mode=args.mode, scope_id=args.scope)
+            print(json.dumps(result, ensure_ascii=False))
+        elif args.command == "picker-ingest":
+            from .data.ingest import import_jsonl
+            print(json.dumps(import_jsonl(store, args.path), ensure_ascii=False))
+        elif args.command == "picker-collect":
+            from .data.intraday_collector import collect_intraday
+            ids = args.index_ids.split(",") if args.index_ids else None
+            print(json.dumps(collect_intraday(settings, store, args.at, index_ids=ids), ensure_ascii=False))
         elif args.command == "review":
             from .workbench import record_review
             record_review(store,review_id=args.review_id,reviewer=args.reviewer,decision=args.decision,publication_id=args.publication_id,security_id=args.security_id,note=args.note); print(json.dumps({"status":"RECORDED"},ensure_ascii=False))
@@ -107,7 +122,7 @@ def main(argv=None):
             target_path.parent.mkdir(parents=True,exist_ok=True)
             source=sqlite3.connect(args.source); target=sqlite3.connect(args.target); source.backup(target); target.close(); source.close(); print(json.dumps({"status":"SUCCESS","source":args.source,"target":args.target},ensure_ascii=False))
         return 0
-    except (ConfigError, RuntimeError, ValueError) as exc:
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
         print(f"ATI error: {exc}", file=sys.stderr); return 2
     finally:
         try: store.close()
