@@ -1,0 +1,17 @@
+[Unit]
+Description=ATI BaoStock historical minute checkpoint worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ati
+Group=ati
+WorkingDirectory=/opt/ati
+EnvironmentFile=/etc/ati/baostock.env
+ExecStart=/opt/ati/.venv-baostock/bin/python -m ati.data.baostock_backfill --daily-limit 12000 --gap 1 --max-requests 450 --wall-seconds 520 --prune
+TimeoutStartSec=9min
+Nice=10
+MemoryMax=256M
+NoNewPrivileges=yes
+PrivateTmp=yes

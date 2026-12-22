@@ -1,0 +1,17 @@
+[Unit]
+Description=ATI authorized A-share minute bars
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ati
+Group=ati
+WorkingDirectory=/opt/ati
+EnvironmentFile=/etc/ati/minute.env
+ExecStart=/usr/bin/python3 -m ati.data.minute_refresh refresh --prune
+TimeoutStartSec=50s
+Nice=10
+MemoryMax=192M
+NoNewPrivileges=yes
+PrivateTmp=yes

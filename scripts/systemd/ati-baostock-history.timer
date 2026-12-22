@@ -1,0 +1,10 @@
+[Unit]
+Description=Resume ATI BaoStock history in ten-minute off-peak windows
+
+[Timer]
+OnCalendar=*-*-* 00..08:00/10:45 Asia/Shanghai
+OnCalendar=*-*-* 19..23:00/10:45 Asia/Shanghai
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh ATI verified minute bars separately from the picker
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 10:30..34:10 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 11:30..34:10 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 13:45..49:10 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 14:00..54:10 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 15:00..04:10 Asia/Shanghai
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
