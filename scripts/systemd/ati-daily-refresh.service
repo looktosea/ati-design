@@ -9,4 +9,5 @@ User=ati
 WorkingDirectory=/opt/ati
 EnvironmentFile=/etc/ati/ati.env
 ExecStart=/usr/bin/python3 -m ati.data.daily_refresh
+SuccessExitStatus=3
 TimeoutStartSec=2h
