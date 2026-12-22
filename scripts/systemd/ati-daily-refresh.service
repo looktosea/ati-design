@@ -1,0 +1,12 @@
+[Unit]
+Description=ATI official Fuyao closing bars and calendar refresh
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ati
+WorkingDirectory=/opt/ati
+EnvironmentFile=/etc/ati/ati.env
+ExecStart=/usr/bin/python3 -m ati.data.daily_refresh
+TimeoutStartSec=2h

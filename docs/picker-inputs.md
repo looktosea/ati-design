@@ -28,3 +28,30 @@ python -m ati run --cutoff 2026-12-18T14:50:00+08:00 --mode REPLAY --scope resea
 ```
 
 默认市场基准为 `000985.SH`。指数 K 线使用同一 `bar` 格式，`security_id` 填指数代码。行业上下文可使用导入身份中的 `industry_index_id`，或已存档的Fuyao行业成分。当前常规Fuyao快照缺少明确交易状态、涨跌停价格和真实分钟 OHLC。输入不足的策略会显示数据不足，具备所需输入且没有证券通过资格筛选的策略会显示无候选。
+
+### 生产数据来源
+
+| 输入 | 已公开的扶摇能力 | 核验要求 |
+| --- | --- | --- |
+| 名称、交易所、上市日 | 标的列表返回 `name`、`exchange`、`list_date`。 | 代码表的名称可识别明确的 ST 或退市风险标记。交易状态、涨跌停价格与风险事件须单独核验。[标的列表](https://fuyao.aicubes.cn/docs/api-reference/ticker-list/) |
+| 决策时点的个股行情 | 全市场快照给出最新价、前收盘、当日开高低和累计量额。 | 同一快照批次需覆盖沪深北。成交状态、涨跌停价、分钟 OHLC 由有授权的来源补齐，随报价或当日有效身份导入。[股票行情](https://fuyao.aicubes.cn/docs/api-reference/prices/) |
+| 重大风险事件 | 扶摇事件库目前限同花顺 AI 客户端使用。涨跌停和炸板榜单记录已触及特定价位的证券。 | 重大风险状态需由可审计的公告或授权风险数据提供。榜单缺席和新闻缺席均不能作为低风险依据。[资讯事件库](https://fuyao.aicubes.cn/docs/api-reference/news-events/) [涨跌停与炸板](https://fuyao.aicubes.cn/docs/api-reference/limit-up-data/) |
+| 行业归属 | 行业目录、当前成分和当前个股反查均有公开契约。 | 把当时获取的成分按实际接收时点归档。归属存在多个候选且缺少有效主行业证据时，使用明确的 `industry_index_id` 补齐。[指数与板块接口](https://fuyao.aicubes.cn/docs/api-reference/a-share-index/) |
+| 市场基准和行业行情 | 指数快照按代码批量查询。指数历史接口提供日线，批量每组最多 10 个代码。 | 中证全指覆盖沪深北符合条件的证券。验证供应商返回的基准代码、有效时间与历史数据覆盖，再用于当日市场状态计算。[指数行情](https://fuyao.aicubes.cn/docs/api-reference/a-share-index/) [中证全指资料](https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/000985factsheet.pdf) |
+
+`python -m ati csi-history` 用中证指数官网发布的 `000985` 已完成日线初始化约 550 个自然日，也可用 `--recent-days 14` 增量更新。先加载当地交易日历。命令会按交易日过滤图表接口在非交易边界返回的附加点，保留原响应与实际接收时间。指数值以点计，未知单位的量额不入日线观察值。该接口用于已完成日线，盘中基准报价可从获授权的中证指数通或上交所行情网关接入。 [中证指数发布细则](https://oss-ch.csindex.com.cn/notice/20230908165124-%E3%80%8A%E4%B8%AD%E8%AF%81%E6%8C%87%E6%95%B0%E6%9C%89%E9%99%90%E5%85%AC%E5%8F%B8%E8%82%A1%E7%A5%A8%E6%8C%87%E6%95%B0%E8%AE%A1%E7%AE%97%E4%B8%8E%E7%BB%B4%E6%8A%A4%E7%BB%86%E5%88%99.pdf#page=19)
+
+`python -m ati picker-industry-refresh` 通过扶摇按每批最多 100 只股票查询当时的行业关系。也可用 `--codes 600000.SH,000001.SZ` 核验指定股票。供应商只返回一个明确行业时使用该行业。多行业、无行业和已核验的一对一关系分别留档。手头已有授权来源时，可通过带实际接收时间的 `identity` 记录提供已确认的行业。 [同花顺个股反查](https://fuyao.aicubes.cn/docs/api-reference/a-share-index/)
+
+授权补充数据可接入已核验的停复牌、涨跌停价和 ST 状态。Tushare 的 `stk_limit` 提供沪深北每日价格阈值，`suspend_d` 与 `stock_st` 记录有对应状态的证券。对接前需要确认授权、响应覆盖和实际接收时间。每日价格阈值和 ST 清单本身无法证明股票在某个盘中截点仍可交易，也无法证明没有重大风险。 [涨跌停价](https://tushare.pro/document/2?doc_id=183) [停复牌](https://tushare.pro/document/2?doc_id=214) [ST 清单](https://tushare.pro/document/2?doc_id=397)
+
+### Fuyao 日线补齐与每日增量
+
+```bash
+python3 -m ati.data.daily_refresh --codes 600519.SH,000001.SZ --index-ids 000985.SH --max-batches 2
+python3 -m ati.data.daily_refresh
+```
+
+第一条命令验证指定证券、基准及数据库连接。第二条刷新全市场股票、行业指数、基准和交易日历。默认首次回看 550 个自然日，已完成覆盖的股票和指数跳过拉取。持续缺口使用检查点保留并陆续补查，避免每天重取整段历史。提供 `--start` 可以显式重查指定窗口。每请求最多 10 个代码。更新保留实际接收时间及原始批次，回放时可见当时已经收到的版本。每日缺失及停牌可能都表现为当天未返回记录，命令保留缺口。未解决的缺口返回 `PARTIAL` 或 `FAILED` 并输出示例及非零退出码，下一次可继续补齐。配置样例位于 `scripts/systemd`。以现有部署用户、仓库目录及环境文件路径替换样例值。首次全量可能触发服务商日额度，使用 `--max-batches` 分段并查看报告。
+
+[Fuyao 批量日 K](https://fuyao.aicubes.cn/docs/mcp/tools/get_a_share_prices_historical_batch/) · [Fuyao 指数日 K](https://fuyao.aicubes.cn/docs/api-reference/a-share-index/#指数批量历史-k-线) · [Fuyao 日历](https://fuyao.aicubes.cn/docs/api-reference/calendar/)

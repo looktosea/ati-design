@@ -17,6 +17,9 @@ OBSERVATION_PERIOD = timedelta(days=30)
 QUALITY_COUNTERS = (
     "count", "universe_size", "expected_equities", "fresh_quote_count",
     "daily_ready_count", "minimum_daily_sessions", "minimum_coverage",
+    "trade_status_count", "limit_prices_count", "risk_review_count",
+    "industry_membership_count", "industry_quote_count",
+    "benchmark_quote_count", "benchmark_daily_count",
 )
 VERSION_FIELDS = (
     "strategy_version", "policy_version", "factor_version", "parameter_hash",
@@ -81,9 +84,10 @@ def save_run(conn, result, *, decision_cutoff, mode="LIVE", published_at=None):
             key: quality[key] for key in QUALITY_COUNTERS
             if isinstance(quality.get(key), (int, float)) and not isinstance(quality[key], bool)
         })
-        reasons = quality.get("reasons")
-        if isinstance(reasons, (list, tuple)):
-            quality_summary["reasons"] = list(dict.fromkeys(item for item in reasons if isinstance(item, str)))
+        for key in ("reasons", "context_reasons"):
+            reasons = quality.get(key)
+            if isinstance(reasons, (list, tuple)):
+                quality_summary[key] = list(dict.fromkeys(item for item in reasons if isinstance(item, str)))
     blocked = (result.get("status") not in {None, "VALID", "NO_CANDIDATE"}
                or quality_status != "VALID")
     strategies = {

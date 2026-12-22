@@ -1,0 +1,12 @@
+[Unit]
+Description=ATI official Fuyao A-share industry relation refresh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ati
+WorkingDirectory=/opt/ati
+EnvironmentFile=/etc/ati/ati.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m ati picker-industry-refresh

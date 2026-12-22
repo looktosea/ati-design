@@ -79,3 +79,37 @@ class TestMigrationTransactions(TestCase):
                     store.migrate(root)
                 self.assertIsNone(store.conn.execute("SELECT name FROM sqlite_master WHERE name = 'records'").fetchone())
                 self.assertEqual(store.conn.execute("SELECT COUNT(*) FROM schema_migration").fetchone()[0], 0)
+
+
+class TestWriteRetries(TestCase):
+    def test_rollback_journal_retries_commit_after_reader_releases_lock(self):
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as directory:
+            url = f"sqlite:///{Path(directory) / 'test.db'}"
+            with closing(Store(url, timeout=0)) as writer, closing(Store(url, timeout=0)) as reader:
+                writer.conn.execute("CREATE TABLE records(value TEXT)")
+                reader.conn.execute("BEGIN")
+                reader.conn.execute("SELECT * FROM records").fetchall()
+
+                def insert():
+                    writer.conn.execute("INSERT INTO records VALUES ('record')")
+
+                with patch("ati.db.store.sleep", side_effect=lambda _: reader.conn.rollback()) as wait:
+                    writer.write(insert)
+                self.assertEqual(wait.call_count, 1)
+                self.assertFalse(writer.conn.in_transaction)
+                self.assertEqual(writer.conn.execute("SELECT COUNT(*) FROM records").fetchone()[0], 1)
+
+    def test_unavailable_writer_stops_after_bounded_retries(self):
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as directory:
+            url = f"sqlite:///{Path(directory) / 'test.db'}"
+            with closing(Store(url, timeout=0)) as locked, closing(Store(url, timeout=0)) as writer:
+                locked.conn.execute("BEGIN IMMEDIATE")
+                with patch("ati.db.store.sleep") as wait:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        writer.write(lambda: self.fail("contended transaction ran"))
+                self.assertEqual(wait.call_count, 2)
+                self.assertFalse(writer.conn.in_transaction)

@@ -1,7 +1,7 @@
 """Four-strategy publish and replay entry points."""
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
 
 from .data.asof import SHANGHAI, timestamp
 from .data.snapshot import build_snapshot
@@ -11,16 +11,39 @@ from .watchlist import save_run
 
 def _source_manifest(conn, snapshot):
     cutoff = snapshot["decision_cutoff"]
-    counts = {}
-    for table in ("picker_bar", "picker_identity", "picker_quote"):
-        counts[table] = [list(row) for row in conn.execute(f"""
-            SELECT source, COUNT(*), MAX(received_at)
-            FROM {table} WHERE received_at <= ? AND event_time <= ?
-            {"AND decision_cutoff <= ?" if table == "picker_bar" else ""}
-            GROUP BY source ORDER BY source
-        """, (cutoff,) * (3 if table == "picker_bar" else 2))]
+    day = timestamp(cutoff).astimezone(SHANGHAI).date()
+    daily_start = timestamp(datetime.combine(day - timedelta(days=550), time.min, SHANGHAI)).isoformat()
+    minute_start = timestamp(datetime.combine(day - timedelta(days=60), time.min, SHANGHAI)).isoformat()
+    quote_start = timestamp(datetime.combine(day, time(13, 55), SHANGHAI)).isoformat()
+    counts = {"picker_bar": [list(row) for row in conn.execute("""
+        WITH relevant AS (
+            SELECT source, received_at FROM picker_bar
+            WHERE timeframe='1d' AND bar_start BETWEEN ? AND ?
+              AND received_at <= ? AND event_time <= ? AND decision_cutoff <= ?
+            UNION ALL
+            SELECT source, received_at FROM picker_bar
+            WHERE timeframe IN ('1m','5m','15m','60m') AND bar_start BETWEEN ? AND ?
+              AND received_at <= ? AND event_time <= ? AND decision_cutoff <= ?
+        )
+        SELECT source, COUNT(*), MAX(received_at) FROM relevant GROUP BY source ORDER BY source
+    """, (daily_start, cutoff, cutoff, cutoff, cutoff, minute_start, cutoff, cutoff, cutoff, cutoff))]}
+    counts["picker_identity"] = [list(row) for row in conn.execute("""
+        SELECT source, COUNT(*), MAX(received_at) FROM picker_identity
+        WHERE valid_from <= ? AND event_time <= ? AND received_at <= ?
+        GROUP BY source ORDER BY source
+    """, (cutoff, cutoff, cutoff))]
+    counts["picker_quote"] = [list(row) for row in conn.execute("""
+        SELECT source, COUNT(*), MAX(received_at) FROM picker_quote
+        WHERE event_time BETWEEN ? AND ? AND received_at <= ?
+        GROUP BY source ORDER BY source
+    """, (quote_start, cutoff, cutoff))]
+    batch_ids = snapshot["source_batch_ids"]
+    provenance = hashlib.sha256()
+    for batch_id in batch_ids:
+        provenance.update(batch_id.encode() + b"\x00")
     return {"cutoff": cutoff, "scope": snapshot["scope_id"], "quality": snapshot["quality"],
-            "source_batch_ids": snapshot["source_batch_ids"], "external_input_counts": counts}
+            "source_batch_count": len(batch_ids), "provenance_hash": provenance.hexdigest(),
+            "external_input_counts": counts}
 
 
 def run_picker(store, decision_cutoff, *, mode="REPLAY", scope_id=None, config=None,
@@ -48,14 +71,20 @@ def run_picker(store, decision_cutoff, *, mode="REPLAY", scope_id=None, config=N
     if not nested:
         store.conn.execute("BEGIN")
     try:
-        publication = _evaluate(store, cutoff, mode, scope_id, config, calibration, experiments)
+        inputs, result = _evaluate(store, cutoff, mode, scope_id, config, calibration, experiments)
     except BaseException:
         if not nested:
             store.conn.rollback()
         raise
     if not nested:
         store.conn.commit()
-    return publication
+    # Releasing the read snapshot before requesting the write reservation avoids a
+    # failed transaction upgrade if another ATI worker committed in the meantime.
+    def publish():
+        store.conn.execute("INSERT OR IGNORE INTO picker_data_snapshot VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", inputs)
+        return save_run(store.conn, result, decision_cutoff=cutoff, mode=mode)
+
+    return store.write(publish)
 
 
 def _evaluate(store, cutoff, mode, scope_id, config, calibration, experiments):
@@ -75,14 +104,13 @@ def _evaluate(store, cutoff, mode, scope_id, config, calibration, experiments):
         snapshot["securities"] = ()
     result = run_strategies(snapshot, policy, calibration=calibration, experiments=experiments)
     result.update({"quality": snapshot["quality"], "scope_id": snapshot["scope_id"],
-                   "data_snapshot_id": snapshot["data_snapshot_id"]})
-    store.conn.execute("""
-       INSERT OR IGNORE INTO picker_data_snapshot VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (snapshot["data_snapshot_id"], cutoff.isoformat(), mode, snapshot["scope_id"],
-          snapshot["quality"]["status"], json.dumps(snapshot["quality"]["reasons"]),
-          json.dumps(snapshot["source_batch_ids"]), datetime.now(timezone.utc).isoformat(),
-          json.dumps({"quality": snapshot["quality"], "external_input_counts": manifest["external_input_counts"]})))
-    return save_run(store.conn, result, decision_cutoff=cutoff, mode=mode)
+                   "data_snapshot_id": snapshot["data_snapshot_id"],
+                   "provenance_hash": manifest["provenance_hash"]})
+    inputs = (snapshot["data_snapshot_id"], cutoff.isoformat(), mode, snapshot["scope_id"],
+              snapshot["quality"]["status"], json.dumps(snapshot["quality"]["reasons"]),
+              json.dumps(snapshot["source_batch_ids"]), datetime.now(timezone.utc).isoformat(),
+              json.dumps(manifest))
+    return inputs, result
 
 
 def list_publications(store, limit=50):

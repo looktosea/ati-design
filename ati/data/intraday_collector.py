@@ -30,10 +30,21 @@ def collect_intraday(settings, store, scheduled_at, *, index_ids=None):
             JOIN index_membership_snapshot s ON s.index_id = m.index_id
             WHERE m.kind = 'industry'
         """))
-    index_ids = sorted(set(index_ids))
-    # The index API accepts lists. Keep request sizes bounded and keep successful pages.
-    for start in range(0, len(index_ids), 20):
-        ids = index_ids[start:start + 20]
+        index_ids.update(row[0] for row in store.conn.execute("""
+            WITH latest AS (
+                SELECT security_id, MAX(received_at) AS received_at
+                FROM picker_industry_observation WHERE received_at <= ? GROUP BY security_id
+            )
+            SELECT DISTINCT index_id FROM latest
+            JOIN picker_industry_observation USING (security_id, received_at)
+            WHERE status = 'UNIQUE'
+        """, (datetime.now(timezone.utc).isoformat(),)))
+    index_ids = set(index_ids)
+    others = sorted(index_ids - {DEFAULT_BENCHMARK})
+    # An unsupported benchmark must not discard other index observations in the request.
+    groups = [[DEFAULT_BENCHMARK]] if DEFAULT_BENCHMARK in index_ids else []
+    groups.extend(others[start:start + 20] for start in range(0, len(others), 20))
+    for ids in groups:
         try:
             envelope, batch = client.index_snapshot(ids)
         except Exception as exc:

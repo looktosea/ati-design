@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh ATI industry context before the picker session
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:30:00 Asia/Shanghai
+Persistent=true
+
+[Install]
+WantedBy=timers.target

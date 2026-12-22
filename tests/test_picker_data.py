@@ -138,6 +138,11 @@ class PickerDataTest(TestCase):
             publication = run_picker(self.store, Clock.fromisoformat(CUTOFF.isoformat()), mode="LIVE")
             board = read_dashboard(f"sqlite:///{self.root / 'picker.db'}")
         self.assertEqual(publication["quality"]["expected_equities"], 3)
+        self.assertEqual(publication["quality"]["trade_status_count"], 3)
+        self.assertEqual(publication["quality"]["limit_prices_count"], 3)
+        self.assertEqual(publication["quality"]["benchmark_quote_count"], 1)
+        self.assertEqual(publication["quality"]["industry_membership_count"], 3)
+        self.assertEqual(publication["quality"]["context_reasons"], [])
         self.assertEqual(publication["status"], "VALID")
         self.assertEqual(board["cutoff"], publication["decision_cutoff"])
         self.assertEqual(set(board["strategies"]), {"TR", "BR", "OR", "DV"})
@@ -215,3 +220,17 @@ class PickerDataTest(TestCase):
         self.assertEqual(row["received_at"], now.isoformat())
         self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM quote_snapshot").fetchone()[0], 0)
         self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM picker_bar").fetchone()[0], 0)
+
+    def test_publish_does_not_upgrade_a_wal_read_snapshot(self):
+        self.store.conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        writer = Store(f"sqlite:///{self.root / 'picker.db'}", timeout=0)
+        self.addCleanup(writer.close)
+
+        def concurrently_commit(*args, **kwargs):
+            writer.write(lambda: writer.conn.execute("INSERT INTO trading_calendar VALUES ('2030-01-01',1,NULL,NULL)"))
+            return {"status": "BLOCKED"}
+
+        with patch("ati.picker.run_strategies", side_effect=concurrently_commit):
+            publication = run_picker(self.store, CUTOFF, scope_id="test-research")
+        self.assertEqual(publication["status"], "BLOCKED")
+        self.assertEqual(get_publication(self.store, publication["publication_id"]), publication)

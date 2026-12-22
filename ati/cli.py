@@ -23,6 +23,12 @@ def main(argv=None):
     mp = sub.add_parser("index-members"); mp.add_argument("--index-ids", required=True)
     sp = sub.add_parser("index-snapshot"); sp.add_argument("--index-ids", required=True); sp.add_argument("--at", help="UTC/ISO snapshot bucket; repeated runs in one minute are idempotent")
     ih = sub.add_parser("index-history"); ih.add_argument("--index-ids", required=True); ih.add_argument("--start"); ih.add_argument("--end")
+    csi = sub.add_parser("csi-history", help="archive completed CSI All Share daily observations")
+    csi.add_argument("--start", help="first Shanghai date (YYYY-MM-DD)")
+    csi.add_argument("--end", help="last completed Shanghai date (YYYY-MM-DD)")
+    csi.add_argument("--recent-days", type=int, default=550, help="lookback when --start is omitted")
+    industry = sub.add_parser("picker-industry-refresh", help="archive verified current Fuyao industry mappings")
+    industry.add_argument("--codes", help="comma-separated A-share codes, or use the stored security roster")
     lp = sub.add_parser("limit-stats"); lp.add_argument("--trade-date")
     sp = sub.add_parser("schedule"); sp.add_argument("--at", dest="at", help="ISO timestamp; default current time")
     ep = sub.add_parser("evaluate"); ep.add_argument("--as-of", dest="as_of") ; ep.add_argument("--cost-bps", type=float, default=30)
@@ -90,6 +96,16 @@ def main(argv=None):
         elif args.command == "index-history":
             from .pipeline import import_index_history
             result=import_index_history(settings,store,args.index_ids.split(","),args.start,args.end); print(json.dumps(result,ensure_ascii=False))
+        elif args.command == "csi-history":
+            from .data.csi_history import refresh_csi_history
+            result = refresh_csi_history(settings, store, start=args.start, end=args.end, recent_days=args.recent_days)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result["status"] == "SUCCESS" else 3
+        elif args.command == "picker-industry-refresh":
+            from .data.industry_refresh import refresh_industries
+            result = refresh_industries(settings, store, codes=args.codes.split(",") if args.codes else None)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result["status"] == "SUCCESS" else 3
         elif args.command == "limit-stats":
             from .pipeline import import_limit_statistics
             result=import_limit_statistics(settings,store,args.trade_date); print(json.dumps(result,ensure_ascii=False))

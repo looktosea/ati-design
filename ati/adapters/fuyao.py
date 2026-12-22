@@ -13,6 +13,7 @@ class FuyaoError(RuntimeError): pass
 class FuyaoAuthError(FuyaoError): pass
 class FuyaoBusinessError(FuyaoError): pass
 class FuyaoTransportError(FuyaoError): pass
+class FuyaoDailyLimitError(FuyaoTransportError): pass
 
 @dataclass(frozen=True)
 class ApiEnvelope:
@@ -50,6 +51,7 @@ def parse_response(payload: Any, received_at: datetime | None = None) -> ApiEnve
     """Parse the Fuyao ApiResponse envelope without exposing request credentials."""
     if not isinstance(payload, dict): raise FuyaoBusinessError("Fuyao response is not an object")
     code = payload.get("code")
+    if code == 2001: raise FuyaoAuthError("Fuyao authentication failed (code=2001)")
     if code != 0: raise FuyaoBusinessError(f"Fuyao business error code={code}")
     data = payload.get("data")
     source_value = (data or {}).get("timestamp") if isinstance(data, dict) else payload.get("timestamp")
@@ -96,6 +98,13 @@ class FuyaoClient:
                 break
             except HTTPError as exc:
                 last = exc
+                if exc.code == 429:
+                    try:
+                        limited = json.loads(exc.read(10_000))
+                    except (OSError, ValueError, TypeError):
+                        limited = {}
+                    if isinstance(limited, dict) and limited.get("message") == "daily_limited":
+                        raise FuyaoDailyLimitError("Fuyao daily request quota exhausted") from exc
                 if exc.code in (401, 403): raise FuyaoAuthError(f"Fuyao authentication failed (HTTP {exc.code})") from exc
                 if exc.code not in (408, 425, 429, 500, 502, 503, 504): raise FuyaoTransportError(f"Fuyao HTTP {exc.code}") from exc
             except (URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -159,6 +168,13 @@ class FuyaoClient:
 
     def indexes_for_security(self, security_id):
         return self.request_and_save("/api/a-share-index/constituents/ths-index-list-by-stock", {"thscode": security_id})
+
+    def indexes_for_securities(self, security_ids, *, kind):
+        codes = list(security_ids)
+        if not 1 <= len(codes) <= 100:
+            raise ValueError("index reverse lookup requires 1 to 100 stock codes")
+        return self.request_and_save("/api/a-share-index/constituents/ths-index-list-by-stock",
+                                     {"thscode": ",".join(codes), "type": kind})
 
     def index_snapshot(self, index_ids):
         ids = list(index_ids)

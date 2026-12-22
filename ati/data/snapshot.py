@@ -1,6 +1,7 @@
 """Read point-in-time inputs from the existing archive and verified external records."""
 from collections import defaultdict
 from datetime import datetime, time, timedelta
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -152,50 +153,97 @@ def _memberships(conn, cutoff):
         memberships[row["security_id"]].add(row["index_id"])
         sources.update((row["source_batch_id"], row["master_batch"]))
     # Multiple currently valid memberships lack a provider-designated primary industry.
-    return {sid: next(iter(ids)) for sid, ids in memberships.items() if len(ids) == 1}, sources
+    resolved = {sid: next(iter(ids)) for sid, ids in memberships.items() if len(ids) == 1}
+    current = conn.execute("""
+        WITH latest AS (
+            SELECT security_id, MAX(received_at) AS received_at
+            FROM picker_industry_observation WHERE received_at<=? GROUP BY security_id
+        )
+        SELECT observation.security_id, observation.index_id, observation.source_batch_id
+        FROM latest JOIN picker_industry_observation observation USING (security_id, received_at)
+    """, (cutoff.isoformat(),))
+    for sid, index_id, source in current:
+        sources.add(source)
+        if index_id:
+            resolved[sid] = index_id
+        else:
+            resolved.pop(sid, None)
+    return resolved, sources
 
 
-def _legacy_daily(conn, sid, day, cutoff, is_index):
+@lru_cache(maxsize=1024)
+def _daily_interval(trade_date):
+    session = datetime.fromisoformat(trade_date).date()
+    return tuple(timestamp(_date_time(session, clock)).isoformat() for clock in (time(9, 30), time(15)))
+
+
+def _daily_observations(conn, sid, day, cutoff, is_index):
     table, id_col = ("index_daily_bar", "index_id") if is_index else ("daily_bar", "security_id")
-    rows = conn.execute(f"""
+    lower = (day - timedelta(days=550)).isoformat()
+    upper = day.isoformat()
+    as_of = cutoff.isoformat()
+    args = (sid, upper, lower, as_of)
+    legacy = conn.execute(f"""
        SELECT h.*, b.source_name, b.received_at
        FROM {table} h JOIN source_batch b ON b.batch_id = h.source_batch_id
-       WHERE h.{id_col} = ? AND h.trade_date < ? AND h.trade_date >= ? AND
-         julianday(b.received_at) <= julianday(?) AND b.status = 'SUCCESS'
-       ORDER BY h.trade_date, b.received_at
-    """, (sid, day.isoformat(), (day - timedelta(days=550)).isoformat(), cutoff.isoformat()))
-    for row in rows:
-        record = dict(row)
-        trade_day = datetime.fromisoformat(row["trade_date"]).date()
-        start, end = (_date_time(trade_day, clock).isoformat() for clock in (time(9, 30), time(15)))
-        kind = row["price_version"].split("-", 1)[0].upper()
-        if kind not in {"RAW", "FORWARD", "BACKWARD"}:
-            continue
-        record.update(bar_start=start, bar_end=end, event_time=end, decision_cutoff=cutoff.isoformat(),
-                      source=row["source_name"], is_complete=True, price_basis=kind)
-        yield record
+       WHERE h.{id_col} = ? AND h.trade_date < ? AND h.trade_date >= ?
+         AND julianday(b.received_at) <= julianday(?) AND b.status = 'SUCCESS'
+       ORDER BY h.trade_date, julianday(b.received_at)
+    """, args)
+    official = conn.execute("""
+       SELECT h.*, b.source_name, 'raw' AS price_version
+       FROM picker_daily_observation h JOIN source_batch b ON b.batch_id = h.source_batch_id
+       WHERE h.kind = ? AND h.security_id = ? AND h.trade_date < ? AND h.trade_date >= ?
+         AND h.received_at <= ?
+       ORDER BY h.trade_date, h.received_at
+    """, ("INDEX" if is_index else "STOCK", *args))
+    for rows in (legacy, official):
+        for row in rows:
+            record = dict(row)
+            start, end = _daily_interval(row["trade_date"])
+            basis = row["price_version"].split("-", 1)[0].upper()
+            receipt = row["received_at"]
+            if not receipt.endswith("+00:00"):
+                receipt = timestamp(receipt).isoformat()
+            if basis not in {"RAW", "FORWARD", "BACKWARD"} or not end <= receipt <= as_of:
+                continue
+            record.update(bar_start=start, bar_end=end, event_time=end, received_at=receipt,
+                          decision_cutoff=receipt, source=row["source_name"], is_complete=True, price_basis=basis)
+            yield record
 
 
 def _bars(conn, sid, day, cutoff, *, is_index=False):
+    cutoff = timestamp(cutoff)
     rows = conn.execute("""
         SELECT * FROM picker_bar WHERE security_id = ? AND bar_start >= ? AND bar_start <= ?
         ORDER BY bar_start, received_at, source
     """, (sid, timestamp(_date_time(day - timedelta(days=550), time.min)).isoformat(), cutoff.isoformat()))
     daily = defaultdict(dict)
     frames = defaultdict(dict)
-    for bar in complete_bars(_legacy_daily(conn, sid, day, cutoff, is_index), cutoff):
-        if _ohlc(bar):
-            daily[bar["price_basis"]][bar["trade_date"]] = bar
+    for bar in _daily_observations(conn, sid, day, cutoff, is_index):
+        if _ohlc(bar) and not (bar.get("volume_shares") == 0 and bar.get("turnover_cny") == 0):
+            old = daily[bar["price_basis"]].get(bar["trade_date"])
+            if old is None or bar["received_at"] >= old["received_at"]:
+                daily[bar["price_basis"]][bar["trade_date"]] = bar
     for row in rows:
         bar = json.loads(row["payload_json"])
         if not complete_bars([bar], cutoff) or not _ohlc(bar):
             continue
         start = timestamp(bar["bar_start"]).astimezone(SHANGHAI)
         if row["timeframe"] == "1d" and start.date() < day:
-            daily[row["price_basis"]][start.date().isoformat()] = bar
+            date_key = start.date().isoformat()
+            old = daily[row["price_basis"]].get(date_key)
+            if (not (bar.get("volume_shares") == 0 and bar.get("turnover_cny") == 0)
+                    and (old is None or timestamp(bar["received_at"]) >= timestamp(old["received_at"]))):
+                daily[row["price_basis"]][date_key] = bar
         if row["timeframe"] in FRAMES and row["price_basis"] == "RAW" and start.date() >= day - timedelta(days=60):
             frames[row["timeframe"]][timestamp(bar["bar_start"])] = bar
-    basis = max(daily, key=lambda key: (len(daily[key]), key == "RAW", key == "FORWARD"), default=None)
+    def basis_order(basis):
+        quantities = daily[basis]
+        complete = len(quantities) >= MINIMUM_DAILY_HISTORY
+        return complete, max(quantities), complete and basis == "RAW", len(quantities), basis == "FORWARD"
+
+    basis = max(daily, key=basis_order, default=None)
     history = [bar for _, bar in sorted(daily[basis].items())][-MINIMUM_DAILY_HISTORY:] if basis else []
     _aggregate(frames["1m"], frames["5m"], 1, 5)
     _aggregate(frames["5m"], frames["15m"], 5, 15)
@@ -252,7 +300,71 @@ def _listed_date(identity):
 
 def _needs_history(identity, sessions):
     listed = _listed_date(identity)
-    return min(len(sessions), sum(day >= listed[:10] for day in sessions)) if isinstance(listed, str) and listed else len(sessions)
+    return min(MINIMUM_DAILY_HISTORY, sum(day >= listed[:10] for day in sessions)) if isinstance(listed, str) and listed else min(MINIMUM_DAILY_HISTORY, len(sessions))
+
+
+def _risk_inputs(identity, quote, day):
+    values = {}
+    observed_today = timestamp(identity["valid_from"]).astimezone(SHANGHAI).date() == day
+    for key in ("trade_status", "risk_status", "is_st", "limit_up", "limit_down"):
+        value = quote.get(key)
+        if value is None and (observed_today or key in {"risk_status", "is_st"}):
+            value = identity.get(key)
+        values[key] = value
+    return values
+
+
+def _industry_id(sid, identity, memberships, industry_points):
+    industry = identity.get("industry")
+    return identity.get("industry_index_id") or (
+        industry if industry in industry_points else memberships.get(sid)
+    )
+
+
+def _context_coverage(identities, quotes, memberships, index_points, market, day, cutoff):
+    trade_status = limit_prices = risk_reviews = industry_links = industry_quotes = 0
+    for sid, identity in identities.items():
+        values = _risk_inputs(identity, quotes.get(sid, {}), day)
+        if values["trade_status"] not in (None, "", "UNKNOWN") and values["is_st"] in (True, False):
+            trade_status += 1
+        lower, upper = values["limit_down"], values["limit_up"]
+        if (all(isinstance(value, (float, int)) and not isinstance(value, bool) and isfinite(value)
+                for value in (lower, upper)) and 0 < lower < upper):
+            limit_prices += 1
+        risk_status = values["risk_status"]
+        if isinstance(risk_status, str) and risk_status in {
+            "LOW", "MEDIUM", "CLEAR", "HIGH", "DELISTING", "FRAUD",
+            "ILLEGAL", "DETERIORATION", "DELISTING_RISK", "BLOCKED",
+        }:
+            risk_reviews += 1
+        industry = _industry_id(sid, identity, memberships, index_points)
+        if industry:
+            industry_links += 1
+            if _last(index_points.get(industry, {}), cutoff).get("last_price"):
+                industry_quotes += 1
+    benchmark_quote = int(bool(market["quote"].get("last_price")))
+    benchmark_daily = len(market["daily"])
+    context_reasons = [
+        reason for reason, actual in (
+            ("TRADE_STATUS_UNAVAILABLE", trade_status),
+            ("LIMIT_PRICES_UNAVAILABLE", limit_prices),
+            ("VERIFIED_RISK_REVIEW_UNAVAILABLE", risk_reviews),
+            ("INDUSTRY_LINK_UNAVAILABLE", industry_links),
+            ("INDUSTRY_QUOTE_UNAVAILABLE", industry_quotes),
+            ("BENCHMARK_QUOTE_UNAVAILABLE", benchmark_quote),
+            ("BENCHMARK_HISTORY_UNAVAILABLE", benchmark_daily),
+        ) if not actual
+    ]
+    return {
+        "trade_status_count": trade_status,
+        "limit_prices_count": limit_prices,
+        "risk_review_count": risk_reviews,
+        "industry_membership_count": industry_links,
+        "industry_quote_count": industry_quotes,
+        "benchmark_quote_count": benchmark_quote,
+        "benchmark_daily_count": benchmark_daily,
+        "context_reasons": context_reasons,
+    }
 
 
 class SecurityInputs:
@@ -275,20 +387,17 @@ class SecurityInputs:
             equity_points = self.points["STOCK"].get(sid, {})
             quote = _last(equity_points, self.cutoff)
             industry = identity.get("industry") or self.memberships.get(sid)
-            industry_id = identity.get("industry_index_id") or (industry if industry in self.points["INDEX"] else self.memberships.get(sid))
+            industry_id = _industry_id(sid, identity, self.memberships, self.points["INDEX"])
             index_points = self.points["INDEX"].get(industry_id, {})
             if industry_id and industry_id not in sectors:
                 sectors[industry_id] = _bars(self.conn, industry_id, self.day, self.cutoff, is_index=True)
             sector = sectors.get(industry_id, {})
             history = _bars(self.conn, sid, self.day, self.cutoff)
-            identity = dict(identity)
-            observed_today = timestamp(identity["valid_from"]).astimezone(SHANGHAI).date() == self.day
-            for key in ("trade_status", "limit_up", "limit_down"):
-                if not observed_today:
+            risk = _risk_inputs(identity, quote, self.day)
+            identity = {**identity, **risk}
+            for key, value in risk.items():
+                if value is None:
                     identity.pop(key, None)
-            for key in ("trade_status", "risk_status", "is_st", "limit_up", "limit_down"):
-                if quote.get(key) is not None:
-                    identity[key] = quote[key]
             if identity.get("is_st") is not None:
                 identity["is_st"] = bool(identity["is_st"])
             yield {
@@ -307,32 +416,59 @@ def _daily_counts(conn, cutoff, sessions):
     if not sessions:
         return {}, set()
     start, end = sessions[0], sessions[-1]
-    rows = conn.execute(f"""
-        SELECT d.security_id, d.price_version, COUNT(DISTINCT d.trade_date) AS quantity,
-               GROUP_CONCAT(DISTINCT d.source_batch_id) AS sources
-        FROM daily_bar d JOIN source_batch b ON b.batch_id = d.source_batch_id
-        WHERE d.trade_date BETWEEN ? AND ? AND julianday(b.received_at) <= julianday(?)
-          AND d.trade_date IN ({','.join('?' for _ in sessions)})
-          AND b.status = 'SUCCESS' AND d.open > 0 AND d.close > 0
-          AND d.high >= MAX(d.open,d.close) AND d.low <= MIN(d.open,d.close) AND d.low > 0
-        GROUP BY d.security_id, d.price_version
-    """, (start, end, cutoff.isoformat(), *sessions))
-    counts = defaultdict(int)
+    as_of = timestamp(cutoff).isoformat()
+    params = (start, end, as_of, start, end, as_of,
+              timestamp(_date_time(datetime.fromisoformat(start).date(), time(9, 30))).isoformat(),
+              timestamp(_date_time(datetime.fromisoformat(end).date(), time(9, 30))).isoformat(),
+              as_of, as_of, as_of, start, end, as_of)
+    rows = conn.execute("""
+        WITH evidenced AS (
+            SELECT h.security_id, CASE
+                WHEN h.price_version LIKE 'raw-%' THEN 'RAW'
+                WHEN h.price_version LIKE 'forward-%' THEN 'FORWARD'
+                WHEN h.price_version LIKE 'backward-%' THEN 'BACKWARD' END AS basis,
+                h.trade_date, h.source_batch_id
+            FROM daily_bar h JOIN source_batch b ON b.batch_id = h.source_batch_id
+            WHERE h.trade_date BETWEEN ? AND ? AND julianday(b.received_at) <= julianday(?) AND b.status='SUCCESS'
+              AND julianday(b.received_at) >= julianday(h.trade_date || 'T07:00:00Z')
+              AND h.open > 0 AND h.close > 0 AND h.low > 0
+              AND h.high >= MAX(h.open,h.close) AND h.low <= MIN(h.open,h.close)
+              AND NOT (COALESCE(h.volume_shares,-1)=0 AND COALESCE(h.turnover_cny,-1)=0)
+            UNION ALL
+            SELECT security_id, 'RAW', trade_date, source_batch_id
+            FROM picker_daily_observation
+            WHERE kind='STOCK' AND trade_date BETWEEN ? AND ? AND received_at <= ?
+            UNION ALL
+            SELECT security_id, price_basis, substr(bar_start,1,10), NULL
+            FROM picker_bar
+            WHERE timeframe='1d' AND bar_start BETWEEN ? AND ?
+              AND received_at <= ? AND event_time <= ? AND decision_cutoff <= ? AND is_complete=1
+              AND julianday(bar_end) <= julianday(event_time)
+              AND NOT (COALESCE(json_extract(payload_json,'$.volume_shares'),-1)=0
+                       AND COALESCE(json_extract(payload_json,'$.turnover_cny'),-1)=0)
+        )
+        SELECT e.security_id, e.basis, COUNT(DISTINCT e.trade_date) AS quantity,
+               MAX(e.trade_date) AS latest, GROUP_CONCAT(DISTINCT e.source_batch_id) AS sources
+        FROM evidenced e JOIN trading_calendar c ON c.trade_date=e.trade_date AND c.is_trading_day=1
+        LEFT JOIN source_batch cb ON cb.batch_id=c.source_batch_id
+        WHERE e.trade_date BETWEEN ? AND ? AND e.basis IS NOT NULL
+          AND (cb.batch_id IS NULL OR cb.received_at <= ?)
+        GROUP BY e.security_id, e.basis
+    """, params)
+    counts = defaultdict(dict)
     sources = set()
     for row in rows:
-        counts[row["security_id"]] = max(counts[row["security_id"]], row["quantity"])
-        sources.update(row["sources"].split(","))
-    starts = [timestamp(_date_time(datetime.fromisoformat(session).date(), time(9, 30))).isoformat()
-              for session in sessions]
-    rows = conn.execute(f"""
-        SELECT security_id, price_basis, COUNT(DISTINCT bar_start) AS quantity
-        FROM picker_bar
-        WHERE timeframe = '1d' AND bar_start IN ({','.join('?' for _ in starts)})
-          AND received_at <= ? AND event_time <= ? AND decision_cutoff <= ? AND is_complete = 1
-        GROUP BY security_id, price_basis
-    """, (*starts, cutoff.isoformat(), cutoff.isoformat(), cutoff.isoformat()))
-    for row in rows:
-        counts[row["security_id"]] = max(counts[row["security_id"]], row["quantity"])
+        counts[row["security_id"]][row["basis"]] = (row["quantity"], row["latest"])
+        if row["sources"]:
+            sources.update(row["sources"].split(","))
+    index_sources = conn.execute("""
+        SELECT source_batch_id FROM picker_daily_observation
+        WHERE kind='INDEX' AND trade_date BETWEEN ? AND ? AND received_at <= ?
+        UNION
+        SELECT h.source_batch_id FROM index_daily_bar h JOIN source_batch b ON b.batch_id=h.source_batch_id
+        WHERE h.trade_date BETWEEN ? AND ? AND julianday(b.received_at) <= julianday(?) AND b.status='SUCCESS'
+    """, (start, end, as_of, start, end, as_of))
+    sources.update(row["source_batch_id"] for row in index_sources)
     return counts, sources
 
 
@@ -356,9 +492,10 @@ def build_snapshot(store, decision_cutoff, *, mode="REPLAY", scope_id=None):
         LEFT JOIN source_batch b ON b.batch_id = c.source_batch_id
         WHERE c.trade_date <= ? AND c.is_trading_day = 1
           AND (c.source_batch_id IS NULL OR julianday(b.received_at) <= julianday(?))
-        ORDER BY c.trade_date DESC LIMIT ?
-    """, (trade_date, cutoff.isoformat(), MINIMUM_DAILY_HISTORY + 1)).fetchall()
-    sessions = sorted(row["trade_date"] for row in calendar if row["trade_date"] < trade_date)[-MINIMUM_DAILY_HISTORY:]
+          AND c.trade_date >= ?
+        ORDER BY c.trade_date DESC
+    """, (trade_date, cutoff.isoformat(), (local_day - timedelta(days=550)).isoformat())).fetchall()
+    sessions = sorted(row["trade_date"] for row in calendar if row["trade_date"] < trade_date)
     batch_ids.update(row["source_batch_id"] for row in calendar if row["source_batch_id"])
     if not calendar or calendar[0]["trade_date"] != trade_date:
         reasons.add("NON_TRADING_DAY_OR_CALENDAR_MISSING")
@@ -369,8 +506,12 @@ def build_snapshot(store, decision_cutoff, *, mode="REPLAY", scope_id=None):
     current_quotes = {sid: mark for sid in identities if
                       (mark := _last(points["STOCK"].get(sid, {}), cutoff)).get("last_price")}
     expected = len(verified_symbols or ()) if explicit_scope == "ALL_A_SHARES" else len(identities)
-    history_ready = sum(bool(required := _needs_history(row, sessions)) and counts.get(sid, 0) >= required
-                        for sid, row in identities.items())
+    history_ready = sum(
+        bool(required := _needs_history(row, sessions)) and any(
+            count >= required and latest == sessions[-1] for count, latest in counts.get(sid, {}).values()
+        )
+        for sid, row in identities.items()
+    )
     if not identities:
         reasons.add("UNIVERSE_MISSING")
     if expected and len(current_quotes) / expected < MINIMUM_COVERAGE:
@@ -387,12 +528,15 @@ def build_snapshot(store, decision_cutoff, *, mode="REPLAY", scope_id=None):
     breadth = [row["last_price"] > row["prev_close"] for row in current_quotes.values()
                if isinstance(row.get("prev_close"), (float, int)) and row["prev_close"] > 0]
     market = _bars(conn, DEFAULT_BENCHMARK, local_day, cutoff, is_index=True)
+    batch_ids.update(row["source_batch_id"] for row in market["daily"] if row.get("source_batch_id"))
     market.update(quote=_last(market_points, cutoff), breadth=mean(breadth) if breadth else None,
                   quote_points=[market_points[key] for key in sorted(market_points)])
     quality = {"status": "BLOCKED" if reasons else "VALID", "reasons": sorted(reasons),
                "universe_size": len(identities), "expected_equities": expected,
                "fresh_quote_count": len(current_quotes), "daily_ready_count": history_ready,
-               "minimum_daily_sessions": MINIMUM_DAILY_HISTORY, "minimum_coverage": MINIMUM_COVERAGE}
+               "minimum_daily_sessions": MINIMUM_DAILY_HISTORY, "minimum_coverage": MINIMUM_COVERAGE,
+               **_context_coverage(identities, current_quotes, memberships, points["INDEX"], market,
+                                   local_day, cutoff)}
     return {"decision_cutoff": cutoff.isoformat(), "mode": mode, "scope_id": explicit_scope,
             "universe_scope": explicit_scope, "quality": quality, "source_batch_ids": sorted(batch_ids),
             "market": market, "securities": SecurityInputs(conn, cutoff, identities, memberships, points, sessions)}

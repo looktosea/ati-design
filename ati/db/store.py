@@ -1,30 +1,57 @@
 from __future__ import annotations
 import json, re, sqlite3
 from datetime import datetime, timezone
+from random import uniform
+from time import sleep
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
 class Store:
-    def __init__(self, url="sqlite:///data/ati.db"):
-        if not url.startswith("sqlite:///"): raise ValueError("only sqlite:/// URLs are supported in v0.1")
-        self.path = Path(url[10:]); self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path); self.conn.row_factory = sqlite3.Row; self.conn.execute("PRAGMA foreign_keys=ON")
-    def close(self): self.conn.close()
+    def __init__(self, url="sqlite:///data/ati.db", *, timeout=12.0):
+        if not url.startswith("sqlite:///"):
+            raise ValueError("only sqlite:/// URLs are supported in v0.1")
+        self.path = Path(url[10:])
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.path, timeout=timeout)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys=ON")
+
+    def close(self):
+        self.conn.close()
+
+    def write(self, operation):
+        """Retry a short database unit without retaining a stale read transaction."""
+        if self.conn.in_transaction:
+            return operation()
+        for attempt in range(3):
+            try:
+                with self.conn:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    return operation()
+            except sqlite3.OperationalError as exc:
+                error_code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+                if error_code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or attempt == 2:
+                    raise
+                sleep(uniform(0.05, 0.15) * (2 ** attempt))
+
     def migrate(self, directory="migrations"):
         self.conn.commit()
-        self.conn.execute("CREATE TABLE IF NOT EXISTS schema_migration (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
+        if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migration'").fetchone():
+            self.write(lambda: self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS schema_migration (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)
+            """))
         for path in sorted(Path(directory).glob("*.sql")):
             applied = "SELECT 1 FROM schema_migration WHERE version = ?"
             if self.conn.execute(applied, (path.name,)).fetchone():
                 continue
             script = path.read_text(encoding="utf-8")
-            with self.conn:
-                self.conn.execute("BEGIN IMMEDIATE")
+            def apply():
                 if self.conn.execute(applied, (path.name,)).fetchone():
-                    continue
+                    return
                 self._execute_migration(script)
                 self.conn.execute("INSERT INTO schema_migration VALUES (?, ?)",
                                   (path.name, datetime.now(timezone.utc).isoformat()))
+            self.write(apply)
 
     def _execute_migration(self, script):
         # executescript() implicitly commits an open transaction. Let SQLite find
@@ -56,20 +83,41 @@ class Store:
         self.conn.execute("update job_run set status=?,finished_at=?,coverage_json=?,error_code=?,error_message=? where job_run_id=?", (status,datetime.now(timezone.utc).isoformat(),json.dumps(coverage or {},ensure_ascii=False),error_code,error_message,job_id)); self.conn.commit()
 
     def insert_source_batch(self, batch, coverage=None):
-        existing=self.conn.execute("select batch_id from source_batch where content_sha256=?",(batch.content_sha256,)).fetchone()
+        lookup = "SELECT batch_id FROM source_batch WHERE content_sha256=?"
+        existing = self.conn.execute(lookup, (batch.content_sha256,)).fetchone()
         if existing:
             return existing[0]
-        self.conn.execute("""INSERT INTO source_batch(batch_id,source_name,endpoint,requested_at,source_timestamp,received_at,request_id,coverage_json,status,raw_uri,content_sha256,item_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (batch.batch_id,batch.source_name,batch.endpoint,batch.requested_at.isoformat(),batch.source_timestamp.isoformat() if batch.source_timestamp else None,batch.received_at.isoformat(),batch.request_id,json.dumps(coverage or {},ensure_ascii=False),batch.status,batch.raw_uri,batch.content_sha256,batch.item_count)); self.conn.commit(); return batch.batch_id
+
+        def save():
+            self.conn.execute("""
+                INSERT INTO source_batch(batch_id,source_name,endpoint,requested_at,source_timestamp,received_at,
+                    request_id,coverage_json,status,raw_uri,content_sha256,item_count)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(content_sha256) DO NOTHING
+            """, (batch.batch_id, batch.source_name, batch.endpoint, batch.requested_at.isoformat(),
+                  batch.source_timestamp.isoformat() if batch.source_timestamp else None, batch.received_at.isoformat(),
+                  batch.request_id, json.dumps(coverage or {}, ensure_ascii=False), batch.status,
+                  batch.raw_uri, batch.content_sha256, batch.item_count))
+            return self.conn.execute(lookup, (batch.content_sha256,)).fetchone()[0]
+
+        return self.write(save)
+
     def insert_security_rows(self, rows, batch_id, snapshot_version, valid_from=None):
         valid_from = valid_from or datetime.now(timezone.utc).isoformat()
+        values = []
         for row in rows:
             ticker = str(row.get("ticker") or row.get("code") or row.get("symbol") or row.get("thscode", "")).split(".")[0]
             exchange = row.get("exchange") or row.get("market") or _exchange(str(row.get("thscode") or ticker))
             security_id = str(row.get("security_id") or row.get("thscode") or (f"{ticker}.{exchange}" if exchange else ticker))
             name = row.get("name") or row.get("security_name")
             is_st = _is_st(name)
-            self.conn.execute("INSERT OR REPLACE INTO security_master_snapshot VALUES (?,?,?,?,?,?,?,?,?,?)", (security_id,ticker,exchange,name,row.get("listed_date"),is_st,"VERIFIED_NAME_ONLY" if is_st is not None else "UNVERIFIED",valid_from,snapshot_version,batch_id))
-        self.conn.commit()
+            listed_date = row.get("listed_date") or row.get("list_date")
+            values.append((security_id, ticker, exchange, name, listed_date, is_st,
+                           "VERIFIED_NAME_ONLY" if is_st is not None else "UNVERIFIED",
+                           valid_from, snapshot_version, batch_id))
+        if values:
+            self.write(lambda: self.conn.executemany(
+                "INSERT OR REPLACE INTO security_master_snapshot VALUES (?,?,?,?,?,?,?,?,?,?)", values))
+
     def insert_calendar_rows(self, rows, batch_id):
         for row in rows:
             if isinstance(row, str): date, is_day, session = row, 1, None
@@ -90,14 +138,21 @@ class Store:
         self.conn.commit(); return count
 
     def insert_index_catalog(self, rows, batch_id, snapshot_version="index-v1", valid_from=None, kind="ths"):
-        valid_from = valid_from or datetime.now(timezone.utc).isoformat(); count = 0
+        valid_from = valid_from or datetime.now(timezone.utc).isoformat()
+        values = []
         for row in rows:
             index_id = str(row.get("index_id") or row.get("thscode") or row.get("code") or row.get("ticker") or "")
-            if not index_id: continue
-            self.conn.execute("""INSERT OR REPLACE INTO index_master
+            if index_id:
+                values.append((index_id, str(row.get("index_code") or row.get("ticker") or index_id),
+                               row.get("name") or row.get("index_name"), kind, row.get("exchange"),
+                               valid_from, row.get("valid_to"), snapshot_version, batch_id))
+        if values:
+            self.write(lambda: self.conn.executemany("""
+                INSERT OR REPLACE INTO index_master
                 (index_id,index_code,name,kind,exchange,valid_from,valid_to,snapshot_version,source_batch_id)
-                VALUES (?,?,?,?,?,?,?,?,?)""", (index_id,str(row.get("index_code") or row.get("ticker") or index_id),row.get("name") or row.get("index_name"),kind,row.get("exchange"),valid_from,row.get("valid_to"),snapshot_version,batch_id)); count += 1
-        self.conn.commit(); return count
+                VALUES (?,?,?,?,?,?,?,?,?)
+            """, values))
+        return len(values)
 
     def insert_index_members(self, index_id, rows, batch_id, snapshot_version="index-v1", valid_from=None):
         valid_from = valid_from or datetime.now(timezone.utc).isoformat(); count = 0
@@ -107,6 +162,41 @@ class Store:
             self.conn.execute("""INSERT OR REPLACE INTO index_membership_snapshot
                 (index_id,security_id,valid_from,valid_to,snapshot_version,source_batch_id) VALUES (?,?,?,?,?,?)""", (index_id,sid,row.get("valid_from",valid_from),row.get("valid_to"),snapshot_version,batch_id)); count += 1
         self.conn.commit(); return count
+
+    def replace_index_members(self, index_id, rows, batch_id, observed_at):
+        """Apply a complete, current provider constituent list from actual receipt time."""
+        active_version = "fuyao-members-v2"
+        ids = set()
+        for row in rows:
+            sid = row.get("thscode") if isinstance(row, dict) else None
+            if not isinstance(sid, str) or not re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", sid):
+                raise ValueError("invalid A-share index constituent")
+            ids.add(sid)
+        with self.conn:
+            latest = self.conn.execute("""
+                SELECT MAX(MAX(julianday(valid_from),
+                               COALESCE(julianday(valid_to), julianday(valid_from))))
+                FROM index_membership_snapshot WHERE index_id=?
+            """, (index_id,)).fetchone()[0]
+            moment = self.conn.execute("SELECT julianday(?)", (observed_at,)).fetchone()[0]
+            if moment is None or latest is not None and moment < latest:
+                raise ValueError("index constituent observation time is invalid or out of order")
+            active = {row[0] for row in self.conn.execute("""
+                SELECT DISTINCT security_id FROM index_membership_snapshot
+                WHERE index_id=? AND valid_to IS NULL
+            """, (index_id,))}
+            if latest == moment and active != ids:
+                raise ValueError("conflicting index constituent observation")
+            self.conn.executemany("""
+                UPDATE index_membership_snapshot SET valid_to=?
+                WHERE index_id=? AND security_id=? AND valid_to IS NULL
+            """, [(observed_at, index_id, sid) for sid in sorted(active - ids)])
+            self.conn.executemany("""
+                INSERT INTO index_membership_snapshot
+                (index_id, security_id, valid_from, snapshot_version, source_batch_id)
+                VALUES (?, ?, ?, ?, ?)
+            """, [(index_id, sid, observed_at, active_version, batch_id) for sid in sorted(ids - active)])
+        return len(ids)
 
     def insert_index_snapshot_rows(self, rows, batch_id, event_time=None):
         event_time = event_time or datetime.now(timezone.utc).isoformat(); count = 0

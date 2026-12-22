@@ -1,6 +1,7 @@
 from __future__ import annotations
 import json
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from .adapters.fuyao import FuyaoClient, _items
 from .db.store import Store
 from .quality.gate import evaluate_snapshot
@@ -78,14 +79,24 @@ def import_index_catalog(settings, store, kind="ths"):
         store.finish_job(job_id,"FAILED",{},type(exc).__name__,"index catalog import failed"); raise
 
 def import_index_members(settings, store, index_ids):
-    from .adapters.fuyao import FuyaoClient, _items
-    ids=sorted({str(x).strip() for x in index_ids if str(x).strip()}); key="index-members:"+",".join(ids); job_id, should_run=store.begin_job("index_members",key)
+    ids = sorted({str(value).strip().upper() for value in index_ids if str(value).strip()})
+    if not ids:
+        raise ValueError("at least one index is required")
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    key = f"index-members-v2:{day}:" + ",".join(ids)
+    job_id, should_run = store.begin_job("index_members", key)
     if not should_run: return {"status":"SKIPPED","job_run_id":job_id,"indexes":len(ids)}
     try:
         client=FuyaoClient(settings); store.migrate(); total=0; failures=[]
         for index_id in ids:
             try:
-                envelope,batch=client.index_members(index_id); rows=_items(envelope.data); canonical_batch_id=store.insert_source_batch(batch,{"index_id":index_id,"rows":len(rows)}); total+=store.insert_index_members(index_id,rows,canonical_batch_id)
+                envelope, batch = client.index_members(index_id)
+                rows = envelope.data.get("item") if isinstance(envelope.data, dict) else None
+                if not isinstance(rows, list) or batch.status != "SUCCESS":
+                    raise ValueError("missing complete index constituent response")
+                canonical_batch_id = store.insert_source_batch(batch, {"index_id": index_id, "rows": len(rows)})
+                total += store.replace_index_members(index_id, rows, canonical_batch_id,
+                                                     batch.received_at.isoformat())
             except Exception as exc: failures.append({"index_id":index_id,"error_code":type(exc).__name__})
         status="SUCCESS" if not failures else ("PARTIAL" if total else "FAILED"); result={"status":status,"job_run_id":job_id,"indexes":len(ids),"members":total,"failed":failures}; store.finish_job(job_id,status,result); return result
     except Exception as exc:

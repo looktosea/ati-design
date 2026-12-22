@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh ATI daily history after the A-share close
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 16:15:00 Asia/Shanghai
+Persistent=true
+Unit=ati-daily-refresh.service
+
+[Install]
+WantedBy=timers.target
