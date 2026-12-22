@@ -22,6 +22,7 @@ HOURLY_RETENTION = 60
 MAX_ATTEMPTS = 3
 RESTRICTED = "10001011"
 NETWORK_ERRORS = {"10002006", "10002007", "10002008"}
+NETWORK_BACKOFF = (30, 120, 300, 900, 3600)
 TASK_KEY = ("security_id", "kind", "start_date", "end_date")
 
 
@@ -33,16 +34,20 @@ def _day(now):
     return now.astimezone(SHANGHAI).date()
 
 
-def _plan(store, now, symbols, warmup_days):
+def _market_sessions(store, now):
     local = now.astimezone(SHANGHAI)
     target = local.date() if local.time() >= HISTORY_RELEASE else local.date() - timedelta(days=1)
     earliest = local.date() - timedelta(days=HOURLY_RETENTION)
-    warmup_start = (local.date() - timedelta(days=warmup_days)).isoformat()
-    tail_earliest = local.date() - timedelta(days=TAIL_RETENTION)
-    days = [row[0] for row in store.conn.execute("""
+    return [row[0] for row in store.conn.execute("""
         SELECT trade_date FROM trading_calendar
         WHERE is_trading_day = 1 AND trade_date BETWEEN ? AND ? ORDER BY trade_date
     """, (earliest.isoformat(), target.isoformat()))]
+
+
+def _plan(store, now, symbols, warmup_days, days):
+    local = now.astimezone(SHANGHAI)
+    warmup_start = (local.date() - timedelta(days=warmup_days)).isoformat()
+    tail_earliest = local.date() - timedelta(days=TAIL_RETENTION)
     if not days or days[-1] < tail_earliest.isoformat():
         return None, set()
     latest = days[-1]
@@ -114,7 +119,7 @@ def _next_task(store, now, symbols):
         SELECT * FROM baostock_history_task WHERE status IN ('PENDING','RETRY')
         AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
         ORDER BY kind DESC, end_date DESC, security_id
-    """, (now.isoformat(),))
+    """, (timestamp(now).isoformat(),))
     return next((dict(row) for row in rows if row["security_id"] in symbols), None)
 
 
@@ -123,40 +128,84 @@ def _quota(store, now):
     return store.conn.execute("SELECT * FROM baostock_history_quota WHERE provider_day=?", (day,)).fetchone()
 
 
+def _connection_state(store, kind):
+    return store.conn.execute("SELECT * FROM baostock_connection_state WHERE kind=?", (kind,)).fetchone()
+
+
+def _quota_report(store, now):
+    row = _quota(store, now)
+    return {"provider_day": _day(now).isoformat(), "reserved_requests": row["reserved_requests"] if row else 0}
+
+
+def _preflight(store, now, requested, daily_limit):
+    for kind in ("RESTRICTION", "NETWORK"):
+        row = _connection_state(store, kind)
+        if not row:
+            continue
+        if timestamp(row["pause_until"]) > now:
+            return row["reason"]
+    quota = _quota(store, now)
+    if quota and quota["reserved_requests"] + requested > daily_limit:
+        return "LOCAL_DAILY_LIMIT"
+    return None
+
+
 def _reserve(store, now, requested, daily_limit):
     def reserve():
+        reason = _preflight(store, now, requested, daily_limit)
+        if reason:
+            return reason
         day = _day(now).isoformat()
-        store.conn.execute("INSERT OR IGNORE INTO baostock_history_quota(provider_day) VALUES (?)", (day,))
-        row = _quota(store, now)
-        if row["pause_until"] and timestamp(row["pause_until"]) > now:
-            return row["pause_reason"]
-        if row["reserved_requests"] + requested > daily_limit:
-            return "LOCAL_DAILY_LIMIT"
-        store.conn.execute("UPDATE baostock_history_quota SET reserved_requests=reserved_requests+? WHERE provider_day=?",
-                           (requested, day))
+        store.conn.execute("""
+            INSERT INTO baostock_history_quota(provider_day,reserved_requests) VALUES (?,?)
+            ON CONFLICT(provider_day) DO UPDATE
+            SET reserved_requests=reserved_requests+excluded.reserved_requests
+        """, (day, requested))
         return None
     return store.write(reserve)
 
 
-def _pause(store, now, reason, restricted):
-    row = _quota(store, now)
-    day = _day(now)
-    errors = row["consecutive_errors"] + 1
-    if restricted:
-        until = datetime.combine(day + timedelta(days=1), time.min, SHANGHAI)
-    else:
-        until = now + timedelta(minutes=min(60, 5 * 2 ** min(errors - 1, 4)))
-    store.write(lambda: store.conn.execute("""
-        UPDATE baostock_history_quota SET pause_until=?, pause_reason=?, consecutive_errors=? WHERE provider_day=?
-    """, (timestamp(until).isoformat(), reason, errors, day.isoformat())))
+def _pause(store, now, reason, restricted=False):
+    kind = "RESTRICTION" if restricted else "NETWORK"
+    year = _day(now).year if restricted else None
+    def persist():
+        previous = _connection_state(store, kind)
+        count = previous["occurrences"] + 1 if previous and previous["restriction_year"] == year else 1
+        seconds = 6 * 3600 * count if restricted else NETWORK_BACKOFF[min(count - 1, len(NETWORK_BACKOFF) - 1)]
+        until = now + timedelta(seconds=seconds)
+        store.conn.execute("""
+            INSERT INTO baostock_connection_state
+                (kind,pause_until,reason,occurrences,restriction_year)
+            VALUES (?,?,?,?,?)
+            ON CONFLICT(kind) DO UPDATE SET pause_until=excluded.pause_until, reason=excluded.reason,
+                occurrences=excluded.occurrences, restriction_year=excluded.restriction_year
+        """, (kind, timestamp(until).isoformat(), reason, count, year))
+    store.write(persist)
 
 
-def _clear_errors(store, now):
-    row = _quota(store, now)
-    if row and row["consecutive_errors"]:
-        store.write(lambda: store.conn.execute("""
-            UPDATE baostock_history_quota SET pause_until=NULL,pause_reason=NULL,consecutive_errors=0 WHERE provider_day=?
-        """, (_day(now).isoformat(),)))
+def _clear_errors(store):
+    if _connection_state(store, "NETWORK"):
+        store.write(lambda: store.conn.execute("DELETE FROM baostock_connection_state WHERE kind='NETWORK'"))
+
+
+def _provider_disconnected(code):
+    return (code.rsplit("_", 1)[-1] in {RESTRICTED, *NETWORK_ERRORS}
+            or code.startswith("BAOSTOCK_LOGIN_") or code == "BAOSTOCK_RESPONSE_TIMEOUT")
+
+
+def _connection_report(store):
+    return {row["kind"]: dict(row) for row in store.conn.execute("SELECT * FROM baostock_connection_state")}
+
+
+def _plan_checkpoint(store, now, key, latest):
+    prior = store.conn.execute("SELECT target_session FROM baostock_plan_checkpoint WHERE scope=?", (key,)).fetchone()
+    if not prior or prior[0] != latest:
+        return False, True
+    due = store.conn.execute("""
+        SELECT 1 FROM baostock_history_task WHERE status IN ('PENDING','RETRY')
+        AND (next_attempt_at IS NULL OR next_attempt_at <= ?) LIMIT 1
+    """, (timestamp(now).isoformat(),)).fetchone()
+    return True, bool(due)
 
 
 def _task_records(rows, task, sessions, receipt):
@@ -191,7 +240,7 @@ def _save_task(store, task, now, status, records=(), hourly=(), reason=None, ret
     latest_first = latest[0]["bar_end"] if latest else None
     latest_last = latest[-1]["bar_end"] if latest else None
     attempts = task["attempts"] + 1
-    retry_at = (now + timedelta(minutes=15 * attempts)).isoformat() if status == "RETRY" else None
+    retry_at = timestamp(now + timedelta(minutes=15 * attempts)).isoformat() if status == "RETRY" else None
     def save():
         inserted = _store_batch(store.conn, [*records, *hourly])
         store.conn.execute("""
@@ -208,7 +257,7 @@ def _save_task(store, task, now, status, records=(), hourly=(), reason=None, ret
                 INSERT OR IGNORE INTO baostock_history_task
                     (security_id,kind,start_date,end_date,status,attempts,next_attempt_at,expected_intervals,reason)
                 VALUES (?,'TAIL',?,?,'RETRY',1,?,48,'CURRENT_SESSION_NOT_YET_COMPLETE')
-            """, (task["security_id"], task["end_date"], task["end_date"], (now + timedelta(minutes=15)).isoformat()))
+            """, (task["security_id"], task["end_date"], task["end_date"], timestamp(now + timedelta(minutes=15)).isoformat()))
             # Some existing installations already queued this date as a one-day
             # task. Reuse the checkpoint if its untouched fetch was superseded.
             store.conn.execute("""
@@ -216,7 +265,7 @@ def _save_task(store, task, now, status, records=(), hourly=(), reason=None, ret
                     reason='CURRENT_SESSION_NOT_YET_COMPLETE'
                 WHERE security_id=? AND kind='TAIL' AND start_date=? AND end_date=?
                     AND status='EXPIRED' AND reason='SUPERSEDED_BY_WINDOW'
-            """, ((now + timedelta(minutes=15)).isoformat(), task["security_id"], task["end_date"], task["end_date"]))
+            """, (timestamp(now + timedelta(minutes=15)).isoformat(), task["security_id"], task["end_date"], task["end_date"]))
         return inserted
     return store.write(save)
 
@@ -265,11 +314,10 @@ def _status(store, now):
             key: row[key] for key in ("symbols", "first_bar_end", "last_bar_end",
                                      "available_intervals", "expected_intervals")
         }
-    quota = _quota(store, now)
     pending = sum(group[state]["symbols"] for market in statuses.values() for group in market.values()
                   for state in ("PENDING", "RETRY") if state in group)
     return {"coverage": statuses, "pending_tasks": pending, "latest_tail_session": latest, "latest_tail": latest_tail,
-            "quota": dict(quota) if quota else {"reserved_requests": 0}}
+            "quota": _quota_report(store, now), "connection": _connection_report(store)}
 
 
 def run_worker(store, client, *, symbols=None, daily_limit=12000, gap=1, max_requests=450,
@@ -287,14 +335,30 @@ def run_worker(store, client, *, symbols=None, daily_limit=12000, gap=1, max_req
             return {"status": "SKIPPED", "reason": "BAOSTOCK_WORKER_ALREADY_RUNNING"}
         if not minute_storage_available(store):
             return {"status": "BLOCKED", "reason": "MINUTE_STORAGE_LOW"}
+        reason = _preflight(store, now, 3, daily_limit)
+        if reason:
+            return {"status": "BLOCKED", "reason": reason, "connection": _connection_report(store),
+                    "quota": _quota_report(store, now)}
+        days = _market_sessions(store, now)
+        if not days or date.fromisoformat(days[-1]) < _day(now) - timedelta(days=TAIL_RETENTION):
+            return {"status": "BLOCKED", "reason": "HISTORICAL_CALENDAR_MISSING"}
+        key = f"FULL:{warmup_days}" if symbols is None else None
+        planned, due = _plan_checkpoint(store, now, key, days[-1]) if key else (False, True)
+        if planned and not due:
+            return {"status": "SKIPPED", "reason": "NO_DUE_HISTORY_TASKS", "target_session": days[-1]}
         selected = _equity_symbols(store, now, symbols)
         supported = [sid for sid in selected if sid[-2:] in {"SH", "SZ"}]
         if not supported:
             return {"status": "BLOCKED", "reason": "BAOSTOCK_SUPPORTED_UNIVERSE_MISSING"}
-        latest, sessions = _plan(store, now, supported, warmup_days)
-        if latest is None:
-            return {"status": "BLOCKED", "reason": "HISTORICAL_CALENDAR_MISSING"}
-        _expire_old(store, now)
+        latest, sessions = days[-1], set(days)
+        if not planned:
+            latest, sessions = _plan(store, now, supported, warmup_days, days)
+            _expire_old(store, now)
+            if key:
+                store.write(lambda: store.conn.execute("""
+                    INSERT INTO baostock_plan_checkpoint(scope,target_session) VALUES (?,?)
+                    ON CONFLICT(scope) DO UPDATE SET target_session=excluded.target_session
+                """, (key, latest)))
         scope = set(supported)
         deadline = monotonic() + wall_seconds
         next_request = monotonic()
@@ -334,7 +398,7 @@ def run_worker(store, client, *, symbols=None, daily_limit=12000, gap=1, max_req
                 now = clock()
                 code = exc.code if isinstance(exc, MinuteProviderError) else "BAOSTOCK_RESPONSE_TIMEOUT"
                 suffix = code.rsplit("_", 1)[-1]
-                if suffix == RESTRICTED or suffix in NETWORK_ERRORS or code.startswith("BAOSTOCK_LOGIN_") or isinstance(exc, _BaoStockDeadline):
+                if _provider_disconnected(code):
                     _pause(store, now, code, restricted=suffix == RESTRICTED)
                     reason = code
                     break
@@ -342,7 +406,7 @@ def run_worker(store, client, *, symbols=None, daily_limit=12000, gap=1, max_req
                 _save_task(store, task, now, outcome, reason=code)
                 counts[outcome.lower()] += 1
                 continue
-            _clear_errors(store, clock())
+            _clear_errors(store)
             records, hourly = _task_records(rows, task, sessions, receipt)
             expected = task["expected_intervals"]
             latest_incomplete = (
@@ -403,8 +467,7 @@ def main():
                                 daily_limit=args.daily_limit, gap=args.gap, max_requests=args.max_requests,
                                 wall_seconds=args.wall_seconds, warmup_days=args.warmup_days,
                                 allow_market_hours=args.allow_market_hours)
-            if (args.prune and result.get("reason") not in {"MARKET_HOURS", "BAOSTOCK_WORKER_ALREADY_RUNNING"}
-                    and minute_storage_available(store)):
+            if args.prune and result.get("this_run", {}).get("inserted") and minute_storage_available(store):
                 result["retention"] = prune_minutes(store)["removed"]
     print(json.dumps(result))
     return int(result.get("status") == "BLOCKED")

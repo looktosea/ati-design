@@ -44,4 +44,4 @@ python3 -m ati.data.baostock_backfill --status
 
 队列、重试和每日请求额度保留在 ATI 数据库。运行中断后会从未完成的任务继续，已入库的 K 线保持原接收时间。每天 20:00（北京时间）后可尝试当天已结束的交易时段。如果供应商当日数据仍缺失，按任务限额重试当天。停牌或无法验证的数据在覆盖和失败状态中显示。 `--status` 显示沪深维度的计划数、已获取区间、最近一天的有效 K 线数和额度。
 
-`scripts/systemd/ati-baostock-history.service` 和 `ati-baostock-history.timer` 提供独立部署样例，默认在北京时间 19:00–次日 08:50 每十分钟续跑。服务使用 `/etc/ati/baostock.env` 配置 ATI 数据库和剩余空间阈值。请调整系统账户、目录和可选 SDK 的虚拟环境路径。ATI 的手动 BaoStock 查询和后台进程使用同一个主机锁，直至 SDK 登出完成。常规间隔 1 秒，首次引导可在供应商规则和本地额度内设更低的 `--gap`，最小 0.2 秒。收到服务限制代码 `10001011` 后暂停到下一个北京时间日，网络错误退避。 [BaoStock 访问规则](https://www.baostock.com/blacklist)
+`scripts/systemd/ati-baostock-history.service` 和 `ati-baostock-history.timer` 提供独立部署样例，默认在北京时间 19:00–次日 08:50 每分钟检查是否有可运行的任务。服务使用 `/etc/ati/baostock.env` 配置 ATI 数据库和剩余空间阈值。请调整系统账户、目录和可选 SDK 的虚拟环境路径。ATI 的手动 BaoStock 查询和后台进程使用同一个主机锁，直至 SDK 登出完成。常规间隔 1 秒，首次引导可在供应商规则和本地额度内设更低的 `--gap`，最小 0.2 秒。连接超时依次退避 30 秒、2 分钟、5 分钟、15 分钟和 60 分钟，成功获取响应后重置。每次重试使用独立的连接，且暂停状态在重启或跨日后继续生效。收到服务限制代码 `10001011` 后，按本自然年记录的次数每次累计 6 小时。暂停结束后按正常串行流程恢复。如果再次收到明确限制，按累计次数延长下一次暂停。 [BaoStock 访问规则](https://www.baostock.com/blacklist)

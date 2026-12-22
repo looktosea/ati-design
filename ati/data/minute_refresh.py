@@ -300,7 +300,7 @@ def backfill_minutes(store, client, *, start, end, minutes=60, symbols=None, sta
         except MinuteProviderError as exc:
             failures[sid] = exc.code
             if (exc.code == "MINUTE_PROVIDER_UNAUTHORIZED" or exc.code.startswith("BAOSTOCK_LOGIN_")
-                    or exc.code.endswith(("_10001011", "_10002007"))):
+                    or exc.code.endswith(("_10001011", "_10002006", "_10002007", "_10002008"))):
                 break
             cursor = sid
             continue
@@ -397,7 +397,7 @@ def _run_backfill(store, args, symbols, token):
         import baostock
     except ImportError:
         return {"status": "BLOCKED", "reason": "BAOSTOCK_SDK_NOT_INSTALLED"}
-    from .baostock_backfill import RESTRICTED, _pause, _reserve
+    from .baostock_backfill import RESTRICTED, _clear_errors, _pause, _provider_disconnected, _reserve
 
     if not 1 <= args.max_requests <= 100:
         raise ValueError("manual backfill allows 1–100 requests")
@@ -411,11 +411,16 @@ def _run_backfill(store, args, symbols, token):
             with _baostock_deadline(45), closing(BaoStockHistoryClient(baostock, gap=1)) as client:
                 result = backfill_minutes(store, client, **kwargs)
         except _BaoStockDeadline:
-            return {"status": "BLOCKED", "reason": "BAOSTOCK_DEADLINE_EXHAUSTED"}
+            code = "BAOSTOCK_RESPONSE_TIMEOUT"
+            _pause(store, datetime.now(timezone.utc), code)
+            return {"status": "BLOCKED", "reason": code}
         for failure in result.get("failures", {}).values():
-            if failure.endswith(f"_{RESTRICTED}"):
-                _pause(store, datetime.now(timezone.utc), failure, restricted=True)
+            if _provider_disconnected(failure):
+                _pause(store, datetime.now(timezone.utc), failure, restricted=failure.endswith(f"_{RESTRICTED}"))
                 break
+        else:
+            if any(group["available"] for group in result.get("coverage", {}).values()):
+                _clear_errors(store)
         return result
 
 
