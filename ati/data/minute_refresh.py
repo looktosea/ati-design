@@ -29,6 +29,7 @@ EXCHANGES = ("SH", "SZ", "BJ")
 MINUTE_FRAMES = (5, 15, 60)
 MAX_RESPONSE_BYTES = 2_000_000
 DEFAULT_MINIMUM_FREE_MIB = 512
+PRUNE_RESERVE_MIB = 256
 
 
 class TushareMinuteClient:
@@ -88,6 +89,12 @@ def minute_storage_available(store):
     if not 512 <= reserve <= 65_536:
         raise ValueError("ATI_MINUTE_MIN_FREE_MIB must be between 512 and 65536")
     return shutil.disk_usage(store.path.parent).free >= reserve * 1024 * 1024
+
+
+def minute_pruning_available(store):
+    # The prune writes short transactions and can use a smaller reserve than
+    # ingestion, while leaving room for SQLite rollback journal or WAL growth.
+    return shutil.disk_usage(store.path.parent).free >= PRUNE_RESERVE_MIB * 1024 * 1024
 
 
 def scheduled_windows(now):
@@ -352,17 +359,19 @@ def prune_minutes(store, *, now=None, tail_days=10, hourly_days=60, limit=5000):
     if not 1 <= tail_days <= hourly_days or not 1 <= limit <= 20000:
         raise ValueError("invalid minute retention limits")
     removed = {}
-    with store.conn:
-        for frame in MINUTE_FRAMES:
-            days = hourly_days if frame == 60 else tail_days
-            cutoff = timestamp(datetime.combine(now.date() - timedelta(days=days), time.min, SHANGHAI)).isoformat()
-            cursor = store.conn.execute("""
+    for frame in MINUTE_FRAMES:
+        if not minute_pruning_available(store):
+            return {"status": "BLOCKED", "reason": "MINUTE_PRUNE_STORAGE_LOW", "removed": removed}
+        days = hourly_days if frame == 60 else tail_days
+        cutoff = timestamp(datetime.combine(now.date() - timedelta(days=days), time.min, SHANGHAI)).isoformat()
+        def delete():
+            return store.conn.execute("""
                 DELETE FROM picker_bar WHERE rowid IN (
                     SELECT rowid FROM picker_bar WHERE timeframe = ? AND bar_start < ? AND source IN (?, ?, ?, ?)
                     ORDER BY bar_start LIMIT ?
                 )
-            """, (f"{frame}m", cutoff, SOURCE, HISTORICAL_SOURCE, BAOSTOCK_SOURCE, BAOSTOCK_ROLLUP_SOURCE, limit))
-            removed[f"{frame}m"] = cursor.rowcount
+            """, (f"{frame}m", cutoff, SOURCE, HISTORICAL_SOURCE, BAOSTOCK_SOURCE, BAOSTOCK_ROLLUP_SOURCE, limit)).rowcount
+        removed[f"{frame}m"] = store.write(delete)
     return {"status": "SUCCESS", "removed": removed}
 
 
@@ -456,7 +465,7 @@ def main():
             if args.command == "refresh":
                 result = refresh_minutes(store, TushareMinuteClient(token), symbols=symbols,
                                          max_requests=args.max_requests)
-                if args.prune and minute_storage_available(store):
+                if args.prune and minute_pruning_available(store):
                     result["retention"] = prune_minutes(store)["removed"]
             else:
                 result = _run_backfill(store, args, symbols, token)

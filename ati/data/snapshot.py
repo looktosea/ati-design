@@ -214,10 +214,15 @@ def _daily_observations(conn, sid, day, cutoff, is_index):
 
 def _bars(conn, sid, day, cutoff, *, is_index=False):
     cutoff = timestamp(cutoff)
+    daily_start = timestamp(_date_time(day - timedelta(days=550), time.min)).isoformat()
+    intraday_start = timestamp(_date_time(day - timedelta(days=60), time.min)).isoformat()
     rows = conn.execute("""
-        SELECT * FROM picker_bar WHERE security_id = ? AND bar_start >= ? AND bar_start <= ?
+        SELECT * FROM picker_bar WHERE security_id = ? AND timeframe = '1d' AND bar_start BETWEEN ? AND ?
+        UNION ALL
+        SELECT * FROM picker_bar WHERE security_id = ? AND timeframe IN ('1m', '5m', '15m', '60m')
+          AND price_basis = 'RAW' AND bar_start BETWEEN ? AND ?
         ORDER BY bar_start, received_at, source
-    """, (sid, timestamp(_date_time(day - timedelta(days=550), time.min)).isoformat(), cutoff.isoformat()))
+    """, (sid, daily_start, cutoff.isoformat(), sid, intraday_start, cutoff.isoformat()))
     daily = defaultdict(dict)
     frames = defaultdict(dict)
     for bar in _daily_observations(conn, sid, day, cutoff, is_index):

@@ -1,14 +1,18 @@
 from contextlib import closing
 from datetime import datetime, timedelta
 import json
+from pathlib import Path
+from shutil import copy2
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
 from ati.data.asof import SHANGHAI, eligible, timestamp
-from ati.data.baostock_backfill import run_worker
+from ati.data.baostock_backfill import _prune_after_backfill, run_worker
 from ati.data.baostock_history import MinuteProviderError, SOURCE, baostock_session_lock
 from ati.data.minute_refresh import BAOSTOCK_ROLLUP_SOURCE
+from ati.data.snapshot import _bars
 from ati.db.store import Store
 
 NOW = datetime.fromisoformat("2026-12-22T20:30:00+08:00")
@@ -206,3 +210,71 @@ class BaoStockWorkerTests(TestCase):
             self.assertEqual(archive.calls, [])
         self.run_test_worker(archive, max_requests=1)
         self.assertEqual(accessed_during_logout, [False])
+
+
+    def test_pruning_keeps_pace_with_more_than_one_batch_of_inserts(self):
+        expired = "2026-12-01T01:30:00+00:00"
+        retained = "2026-12-21T01:30:00+00:00"
+        with self.store.conn:
+            self.store.conn.executemany("""
+                INSERT INTO picker_bar (security_id,timeframe,bar_start,bar_end,source,price_basis,
+                    received_at,event_time,decision_cutoff,is_complete,payload_json)
+                VALUES (?,'5m',?,?,?,'RAW',?,?,?,1,'{}')
+            """, [(f"{index:06d}.SH", expired, expired, SOURCE, expired, expired, expired)
+                  for index in range(5005)]
+                 + [("600000.SH", retained, retained, SOURCE, retained, retained, retained)])
+        self.assertEqual(_prune_after_backfill(self.store, 6000, now=NOW)["5m"], 5005)
+        remaining = self.store.conn.execute("SELECT bar_start FROM picker_bar").fetchall()
+        self.assertEqual([row[0] for row in remaining], [retained])
+
+    def test_new_day_after_017_upgrade_only_pulls_increment_and_never_backdates_availability(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        legacy = directory / "migrations"
+        legacy.mkdir()
+        for source in Path("migrations").glob("*.sql"):
+            if source.name[:3] <= "017":
+                copy2(source, legacy / source.name)
+        store = self.enterContext(closing(Store(f"sqlite:///{directory}/legacy.db")))
+        store.migrate(legacy)
+        store.insert_calendar_rows(["2026-12-04", "2026-12-21", "2026-12-22", "2026-12-23"], None)
+        with store.conn:
+            store.conn.executemany("""
+                INSERT INTO baostock_history_task
+                    (security_id,kind,start_date,end_date,status,expected_intervals,available_intervals)
+                VALUES (?,?,?,?,'DONE',?,?)
+            """, [(CODES[0], "TAIL", "2026-12-21", "2026-12-22", 96, 96),
+                  (CODES[0], "HOURLY_WARMUP", "2026-12-04", "2026-12-04", 4, 4)])
+        store.migrate()
+        receipt = NOW + timedelta(days=1)
+        feed = Archive(receipt)
+        result = run_worker(store, feed, symbols=CODES[:1], clock=lambda: receipt)
+        self.assertEqual(result["status"], "SUCCESS")
+        self.assertEqual(feed.calls, [(CODES[0], 5, receipt.date(), receipt.date())])
+
+        before = _bars(store.conn, CODES[0], receipt.date(), receipt.replace(hour=14, minute=50))
+        self.assertEqual([len(before[f"bars_{frame}"]) for frame in ("5m", "15m", "60m")], [0, 0, 0])
+        after = _bars(store.conn, CODES[0], receipt.date(), receipt)
+        self.assertEqual([len(after[f"bars_{frame}"]) for frame in ("5m", "15m", "60m")], [48, 16, 4])
+
+
+    def test_low_space_prunes_only_expired_collector_bars_and_keeps_wal_margin(self):
+        expired = "2026-12-01T01:30:00+00:00"
+        recent = "2026-12-21T01:30:00+00:00"
+        with self.store.conn:
+            self.store.conn.executemany("""
+                INSERT INTO picker_bar (security_id,timeframe,bar_start,bar_end,source,price_basis,
+                    received_at,event_time,decision_cutoff,is_complete,payload_json)
+                VALUES ('600000.SH','5m',?,?,?,'RAW',?,?,?,1,'{}')
+            """, [(when, when, source, when, when, when)
+                  for when, source in [(expired, SOURCE), (expired, "astock"), (recent, SOURCE)]])
+        mib = 1024 * 1024
+        with patch.dict("os.environ", {"ATI_MINUTE_MIN_FREE_MIB": "3072"}):
+            with patch("ati.data.minute_refresh.shutil.disk_usage", return_value=SimpleNamespace(free=255*mib)):
+                self.assertEqual(_prune_after_backfill(self.store, 0, now=NOW, low_space=True), {})
+            with patch("ati.data.minute_refresh.shutil.disk_usage", return_value=SimpleNamespace(free=1024*mib)):
+                feed = Archive()
+                self.assertEqual(self.run_test_worker(feed)["reason"], "MINUTE_STORAGE_LOW")
+                self.assertEqual(feed.calls, [])
+                self.assertEqual(_prune_after_backfill(self.store, 0, now=NOW, low_space=True)["5m"], 1)
+        remaining = self.store.conn.execute("SELECT bar_start,source FROM picker_bar").fetchall()
+        self.assertEqual({tuple(row) for row in remaining}, {(expired, "astock"), (recent, SOURCE)})

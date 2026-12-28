@@ -12,7 +12,7 @@ from .asof import SHANGHAI, timestamp
 from .baostock_history import BaoStockHistoryClient, MinuteProviderError, SOURCE, baostock_session_lock
 from .minute_refresh import (
     BAOSTOCK_ROLLUP_SOURCE, _BaoStockDeadline, _baostock_deadline,
-    _bar_end, _equity_symbols, _normalize, _store_batch, minute_storage_available, prune_minutes,
+    _bar_end, _equity_symbols, _normalize, _store_batch, minute_pruning_available, minute_storage_available, prune_minutes,
 )
 from .snapshot import _aggregate
 
@@ -20,6 +20,9 @@ HISTORY_RELEASE = time(20)
 TAIL_RETENTION = 10
 HOURLY_RETENTION = 60
 MAX_ATTEMPTS = 3
+PRUNE_BATCH = 5000
+MAX_PRUNE_PER_RUN = 60_000
+LOW_SPACE_PRUNE_LIMIT = 15_000
 RESTRICTED = "10001011"
 NETWORK_ERRORS = {"10002006", "10002007", "10002008"}
 NETWORK_BACKOFF = (30, 120, 300, 900, 3600)
@@ -439,6 +442,21 @@ def run_worker(store, client, *, symbols=None, daily_limit=12000, gap=1, max_req
                 "unsupported_bj": len(selected) - len(supported), "this_run": dict(counts), **health}
 
 
+def _prune_after_backfill(store, inserted, *, now=None, low_space=False):
+    """Keep pace with daily inserts while limiting each SQLite write."""
+    remaining = LOW_SPACE_PRUNE_LIMIT if low_space else min(inserted, MAX_PRUNE_PER_RUN)
+    removed = Counter()
+    while remaining > 0 and minute_pruning_available(store):
+        limit = min(PRUNE_BATCH, remaining)
+        result = prune_minutes(store, now=now, limit=limit)
+        batch = result["removed"]
+        removed.update(batch)
+        if result["status"] == "BLOCKED" or max(batch.values(), default=0) < limit:
+            break
+        remaining -= limit
+    return dict(removed)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--symbols", help="comma-separated qualified codes; defaults to ATI's SH/SZ universe")
@@ -467,8 +485,10 @@ def main():
                                 daily_limit=args.daily_limit, gap=args.gap, max_requests=args.max_requests,
                                 wall_seconds=args.wall_seconds, warmup_days=args.warmup_days,
                                 allow_market_hours=args.allow_market_hours)
-            if args.prune and result.get("this_run", {}).get("inserted") and minute_storage_available(store):
-                result["retention"] = prune_minutes(store)["removed"]
+            inserted = result.get("this_run", {}).get("inserted", 0)
+            low_space = result.get("reason") == "MINUTE_STORAGE_LOW"
+            if args.prune and (inserted or low_space):
+                result["retention"] = _prune_after_backfill(store, inserted, low_space=low_space)
     print(json.dumps(result))
     return int(result.get("status") == "BLOCKED")
 
