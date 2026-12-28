@@ -13,7 +13,7 @@ from ati.data.ingest import import_jsonl
 from ati.data.intraday_collector import collect_intraday
 from ati.data.snapshot import SecurityInputs, build_snapshot
 from ati.db.store import Store
-from ati.picker import get_publication, run_picker
+from ati.picker import _source_manifest, get_publication, run_picker
 from ati.scheduler import run_due
 from ati.web import read_dashboard
 
@@ -234,3 +234,33 @@ class PickerDataTest(TestCase):
             publication = run_picker(self.store, CUTOFF, scope_id="test-research")
         self.assertEqual(publication["status"], "BLOCKED")
         self.assertEqual(get_publication(self.store, publication["publication_id"]), publication)
+
+    def test_live_manifest_matches_indexed_replay_with_mixed_timeframes_and_receipts(self):
+        cutoff = timestamp(CUTOFF)
+        eligible = cutoff - timedelta(days=1)
+        later = cutoff + timedelta(seconds=1)
+
+        def bar(sid, frame, start, *, source="minute", received=eligible,
+                event=eligible, recorded_cutoff=eligible):
+            times = [value.isoformat() for value in (start, event, event, received, recorded_cutoff)]
+            return (sid, frame, *times, source, 1, "RAW", "{}")
+
+        self.store.conn.executemany("INSERT INTO picker_bar VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            bar("000001.SZ", "5m", eligible),
+            bar("000002.SZ", "60m", eligible, received=cutoff),
+            bar("000001.SZ", "1d", cutoff - timedelta(days=80), source="日线"),
+            bar("000001.SZ", "5m", cutoff - timedelta(days=80)),
+            bar("000001.SZ", "1d", cutoff - timedelta(days=600), source="日线"),
+            bar("000001.SZ", "15m", eligible, received=later),
+            bar("000001.SZ", "1m", eligible, event=later),
+            bar("000003.SZ", "5m", eligible, recorded_cutoff=later),
+            bar("000004.SZ", "5m", later),
+        ])
+        snap = {"decision_cutoff": cutoff.isoformat(), "scope_id": "ALL_A_SHARES",
+                "quality": {"status": "BLOCKED"}, "source_batch_ids": ["stocks", "market"]}
+        replay = _source_manifest(self.store.conn, dict(snap, mode="REPLAY"))
+        live = _source_manifest(self.store.conn, dict(snap, mode="LIVE"))
+        self.assertEqual(live, replay)
+        self.assertEqual(live["external_input_counts"]["picker_bar"], [
+            ["minute", 2, cutoff.isoformat()], ["日线", 1, eligible.isoformat()],
+        ])

@@ -15,18 +15,39 @@ def _source_manifest(conn, snapshot):
     daily_start = timestamp(datetime.combine(day - timedelta(days=550), time.min, SHANGHAI)).isoformat()
     minute_start = timestamp(datetime.combine(day - timedelta(days=60), time.min, SHANGHAI)).isoformat()
     quote_start = timestamp(datetime.combine(day, time(13, 55), SHANGHAI)).isoformat()
-    counts = {"picker_bar": [list(row) for row in conn.execute("""
-        WITH relevant AS (
-            SELECT source, received_at FROM picker_bar
-            WHERE timeframe='1d' AND bar_start BETWEEN ? AND ?
+    if snapshot.get("mode") == "LIVE":
+        # The live windows cover most retained rows. A rowid-order pass avoids
+        # millions of random table reads from the timeframe/start index.
+        totals = {}
+        rows = conn.execute("""
+            SELECT source, received_at FROM picker_bar NOT INDEXED
+            WHERE ((timeframe='1d' AND bar_start BETWEEN ? AND ?)
+                OR (timeframe IN ('1m','5m','15m','60m') AND bar_start BETWEEN ? AND ?))
               AND received_at <= ? AND event_time <= ? AND decision_cutoff <= ?
-            UNION ALL
-            SELECT source, received_at FROM picker_bar
-            WHERE timeframe IN ('1m','5m','15m','60m') AND bar_start BETWEEN ? AND ?
-              AND received_at <= ? AND event_time <= ? AND decision_cutoff <= ?
-        )
-        SELECT source, COUNT(*), MAX(received_at) FROM relevant GROUP BY source ORDER BY source
-    """, (daily_start, cutoff, cutoff, cutoff, cutoff, minute_start, cutoff, cutoff, cutoff, cutoff))]}
+        """, (daily_start, cutoff, minute_start, cutoff, cutoff, cutoff, cutoff))
+        for source, received_at in rows:
+            total = totals.get(source)
+            if total is None:
+                totals[source] = [1, received_at]
+            else:
+                total[0] += 1
+                if received_at > total[1]:
+                    total[1] = received_at
+        bar_counts = [[source, *totals[source]] for source in sorted(totals)]
+    else:
+        bar_counts = [list(row) for row in conn.execute("""
+            WITH relevant AS (
+                SELECT source, received_at FROM picker_bar
+                WHERE timeframe='1d' AND bar_start BETWEEN ? AND ?
+                  AND received_at <= ? AND event_time <= ? AND decision_cutoff <= ?
+                UNION ALL
+                SELECT source, received_at FROM picker_bar
+                WHERE timeframe IN ('1m','5m','15m','60m') AND bar_start BETWEEN ? AND ?
+                  AND received_at <= ? AND event_time <= ? AND decision_cutoff <= ?
+            )
+            SELECT source, COUNT(*), MAX(received_at) FROM relevant GROUP BY source ORDER BY source
+        """, (daily_start, cutoff, cutoff, cutoff, cutoff, minute_start, cutoff, cutoff, cutoff, cutoff))]
+    counts = {"picker_bar": bar_counts}
     counts["picker_identity"] = [list(row) for row in conn.execute("""
         SELECT source, COUNT(*), MAX(received_at) FROM picker_identity
         WHERE valid_from <= ? AND event_time <= ? AND received_at <= ?
