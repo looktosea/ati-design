@@ -1,0 +1,12 @@
+[Unit]
+Description=Collect ATI intraday observations before decision cutoffs
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 14:00:00 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 14:04..49/5:00 Asia/Shanghai
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+
+[Install]
+WantedBy=timers.target

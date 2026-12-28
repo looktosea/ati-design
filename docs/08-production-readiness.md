@@ -104,25 +104,19 @@ python3 -m ati l1
 
 ## E. 调度上线
 
-使用带锁脚本，避免同一 VPS 并发运行：
+生产使用相互独立的北京时间墙钟定时器。采集服务在 14:00 和 14:04、14:09、…、14:49 启动。发布服务在 14:30、14:35、14:40、14:45、14:50 后 10 秒启动。14:55 至 15:20 每五分钟检查未完成的业务键，按配置的补跑窗口处理已有截点。部署模板的用户、工作目录和环境文件需要与实例一致。
 
 ```bash
-scripts/run_ati_scheduled.sh
+sudo install -m 0644 scripts/systemd/ati-{capture,schedule}.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ati-capture.timer ati-schedule.timer
+sudo systemctl restart ati-capture.timer ati-schedule.timer
+systemctl list-timers 'ati-capture.timer' 'ati-schedule.timer' --all
 ```
 
-建议用 systemd timer 或 cron 每分钟触发。调度进程必须继承 secret manager 注入的环境变量；不要让 cron 直接读取项目 `.env`：
+替换旧版发布定时器时，使用仓库里的 `ati-schedule.service` 及 `ati-schedule.timer`。服务环境中的 `ATI_SIGNAL_TIMEZONE` 应为 `Asia/Shanghai`，与定时器一致。部署目录之外的环境文件由运行账户读取，凭据不进入仓库、日志或命令参数。检查两类任务分别使用 `journalctl -u ati-capture.service` 与 `journalctl -u ati-schedule.service`。
 
-```ini
-# /etc/systemd/system/ati-schedule.service
-[Service]
-WorkingDirectory=/root/workspace/ati-design
-EnvironmentFile=/etc/ati/ati-runtime.env
-ExecStart=/root/workspace/ati-design/scripts/run_ati_scheduled.sh
-```
-
-`/etc/ati/ati-runtime.env` 只由运行用户读取（权限 600），放在项目目录之外；其中的 `FUYAO_API_KEY` 仍不进入仓库、日志或命令参数。timer 每分钟触发该 service。
-
-每个交易日应产生 14:30、14:35、14:40、14:45、14:50 五个业务键。重试结果必须是 `SKIPPED`，不能创建第二份信号。非交易日、快照过期、覆盖不足时，结果应为 `BLOCKED` 或 `NO_CANDIDATE`，不能沿用上一轮数据。
+采集只在对应的实际分钟发出请求，错过采集分钟后依赖下一轮采集。发布只使用其既定决策截点前已接收的行情。两类任务分别以业务键去重。非交易日不运行。手工运行 `python3 -m ati schedule` 仍同时检查采集和发布，也可用 `--capture-only` 或 `--signal-only` 单独运行。
 
 ## F. 评价和复盘
 

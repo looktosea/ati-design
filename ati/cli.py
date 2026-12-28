@@ -30,7 +30,11 @@ def main(argv=None):
     industry = sub.add_parser("picker-industry-refresh", help="archive verified current Fuyao industry mappings")
     industry.add_argument("--codes", help="comma-separated A-share codes, or use the stored security roster")
     lp = sub.add_parser("limit-stats"); lp.add_argument("--trade-date")
-    sp = sub.add_parser("schedule"); sp.add_argument("--at", dest="at", help="ISO timestamp; default current time")
+    schedule = sub.add_parser("schedule")
+    schedule.add_argument("--at", help="ISO timestamp; default current time")
+    scheduling = schedule.add_mutually_exclusive_group()
+    scheduling.add_argument("--capture-only", action="store_true", help="collect the current scheduled capture only")
+    scheduling.add_argument("--signal-only", action="store_true", help="publish due signals without collecting quotes")
     ep = sub.add_parser("evaluate"); ep.add_argument("--as-of", dest="as_of") ; ep.add_argument("--cost-bps", type=float, default=30)
     rp = sub.add_parser("report"); rp.add_argument("--signal-id")
     sh = sub.add_parser("shadow"); sh.add_argument("--secids", required=True)
@@ -112,7 +116,8 @@ def main(argv=None):
         elif args.command == "schedule":
             from .scheduler import run_due
             at = __import__("datetime").datetime.fromisoformat(args.at.replace("Z", "+00:00")) if args.at else None
-            result=run_due(settings,store,at); print(json.dumps(result,ensure_ascii=False))
+            result = run_due(settings, store, at, capture=not args.signal_only, signals=not args.capture_only)
+            print(json.dumps(result, ensure_ascii=False))
         elif args.command == "evaluate":
             from .evaluation import advance_evaluations
             result=advance_evaluations(store,as_of_date=args.as_of,cost_bps=args.cost_bps,horizons=(settings.primary_horizon,)+settings.aux_horizons); print(json.dumps(result,ensure_ascii=False))

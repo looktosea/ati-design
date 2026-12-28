@@ -1,0 +1,13 @@
+[Unit]
+Description=Publish ATI recommendations for the scheduled cutoffs
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 14:30..50/5:10 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 14:55:10 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 15:00..20/5:10 Asia/Shanghai
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+
+[Install]
+WantedBy=timers.target

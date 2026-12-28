@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, time, timedelta, timezone
+from hashlib import sha256
 
 from .data.asof import timestamp
 from .data.intraday_collector import collect_intraday
@@ -36,44 +37,62 @@ def _capture_slot(local):
     return None
 
 
-def _previous_job(store, key):
-    return store.conn.execute("SELECT job_run_id, status FROM job_run WHERE idempotency_key=?", (key,)).fetchone()
+def _claim_job(store, job, key, *, retry_failed=False):
+    """Claim a business key atomically across the combined and split services."""
+    job_id = "job-" + sha256(key.encode()).hexdigest()
+
+    def claim():
+        row = store.conn.execute("""
+            INSERT INTO job_run (job_run_id,idempotency_key,job_name,status,started_at,coverage_json)
+            VALUES (?, ?, ?, 'RUNNING', ?, '{}')
+            ON CONFLICT(idempotency_key) DO UPDATE SET
+                status='RUNNING', started_at=excluded.started_at, finished_at=NULL,
+                coverage_json='{}', error_code=NULL, error_message=NULL
+            WHERE ? AND job_run.status='FAILED'
+        """, (job_id, key, job, datetime.now(timezone.utc).isoformat(), retry_failed))
+        return job_id if row.rowcount else None
+
+    return store.write(claim)
 
 
-def run_due(settings, store, now=None):
-    """The systemd timer calls this once per minute. Past captures keep their original receipt."""
-    actual_now = datetime.now(timezone.utc)
-    now = timestamp(now) if now is not None else actual_now
-    local = now.astimezone(settings.timezone)
-    trade_date = local.date().isoformat()
-    results = []
-    open_day = _calendar_is_open(store, trade_date)
+def _attempt_capture(settings, store, local):
     slot = _capture_slot(local)
-    # A replay or delayed timer invocation cannot request an old observation from a live endpoint.
-    if open_day and slot and abs(actual_now - now) < timedelta(seconds=60):
-        key = f"picker-capture:{timestamp(slot).isoformat()}"
-        if not _previous_job(store, key):
-            job_id, _ = store.begin_job("picker_capture", key)
-            try:
-                collection = collect_intraday(settings, store, slot)
-            except Exception as exc:
-                collection = {"status": "FAILED", "error_code": type(exc).__name__}
-            store.finish_job(job_id, collection["status"], collection)
-            results.append({**collection, "job_run_id": job_id, "job": "picker_capture"})
+    if slot is None or slot != _capture_slot(datetime.now(settings.timezone)):
+        return []
+    scheduled = timestamp(slot).isoformat()
+    key = f"picker-capture:{scheduled}"
+    job = "picker_capture"
+    if store.conn.execute("SELECT 1 FROM job_run WHERE idempotency_key=?", (key,)).fetchone():
+        return []
+    job_id = _claim_job(store, job, key)
+    if not job_id:
+        return []
+    if slot != _capture_slot(datetime.now(settings.timezone)):
+        collection = {"status": "MISSED", "reason": "CAPTURE_MINUTE_EXPIRED"}
+    else:
+        try:
+            collection = collect_intraday(settings, store, slot)
+        except Exception as exc:
+            collection = {"status": "FAILED", "error_code": type(exc).__name__}
+    result = {**collection, "job_run_id": job_id, "job": job, "scheduled_at": scheduled}
+    store.finish_job(job_id, result["status"], result)
+    return [result]
 
-    if not open_day:
-        return results
-    for cutoff_local in due_cutoffs(settings, now):
+
+def _attempt_signals(settings, store, local, *, actual_clock):
+    results = []
+    for cutoff_local in due_cutoffs(settings, local):
         cutoff = timestamp(cutoff_local).isoformat()
         key = f"picker-signal:{cutoff}"
-        previous = _previous_job(store, key)
-        if previous and previous["status"] != "FAILED":
+        previous = store.conn.execute("SELECT status FROM job_run WHERE idempotency_key=?", (key,)).fetchone()
+        if previous and previous[0] != "FAILED":
             continue
-        timing_status, late_seconds = cutoff_timing(cutoff_local, local, settings.max_backfill_minutes)
-        job_id, maybe_run = store.begin_job("scheduled_picker", key)
-        if not maybe_run:
+        job_id = _claim_job(store, "scheduled_picker", key, retry_failed=True)
+        if not job_id:
             continue
-        result = {"job_run_id": job_id, "trade_date": trade_date, "cutoff": cutoff,
+        started = datetime.now(settings.timezone) if actual_clock else local
+        timing_status, late_seconds = cutoff_timing(cutoff_local, started, settings.max_backfill_minutes)
+        result = {"job_run_id": job_id, "trade_date": local.date().isoformat(), "cutoff": cutoff,
                   "timing_status": timing_status, "late_seconds": late_seconds}
         if timing_status == "MISSED":
             result.update(status="MISSED", reason="MAX_BACKFILL_WINDOW_EXCEEDED")
@@ -86,4 +105,15 @@ def run_due(settings, store, now=None):
                 result.update(status="FAILED", error_code=type(exc).__name__)
         store.finish_job(job_id, result["status"], result)
         results.append(result)
+    return results
+
+
+def run_due(settings, store, now=None, *, capture=True, signals=True):
+    """Run eligible steps. Scheduled capture uses only the current wall-clock minute."""
+    local = (timestamp(now) if now is not None else datetime.now(timezone.utc)).astimezone(settings.timezone)
+    if not _calendar_is_open(store, local.date().isoformat()):
+        return []
+    results = _attempt_capture(settings, store, local) if capture else []
+    if signals:
+        results.extend(_attempt_signals(settings, store, local, actual_clock=now is None))
     return results
