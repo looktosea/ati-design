@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 import json
 from pathlib import Path
@@ -118,3 +118,66 @@ class SSEEvidenceTests(TestCase):
         self.assertTrue(calls[0][0].get_header("User-agent").startswith("ATI/"))
         self.assertEqual(result["status"], "FAILED")
         self.assertIn("HTTP_429", result["failures"].values())
+
+    def test_daily_reference_supplies_bands_and_keeps_intraday_status_unknown(self):
+        reference = {"limit_down": 7.25, "limit_up": 13.45, "suspension_flag": "F"}
+        identity = {"valid_from": CUT.isoformat(), "is_st": False}
+        quote = {"limit_down": 1, "limit_up": 99}
+        observed = _risk_inputs(identity, quote, CUT.date(), reference=reference)
+        self.assertEqual((observed["limit_down"], observed["limit_up"], observed["trade_status"]),
+                         (7.25, 13.45, None))
+        halted = _risk_inputs(identity, quote, CUT.date(), {"trade_status": "SUSPENDED"}, reference)
+        self.assertEqual(halted["trade_status"], "SUSPENDED")
+
+    def test_newer_paired_quote_can_supersede_reference_without_clearing_halt(self):
+        issued = CUT - timedelta(hours=5)
+        ref = {"limit_down": 7.25, "limit_up": 13.45, "event_time": issued.isoformat()}
+        identity = {"valid_from": CUT.isoformat(), "is_st": False, "limit_down": 5}
+        quote = {"limit_down": 7.11, "limit_up": 13.22, "event_time": CUT.isoformat(),
+                 "received_at": CUT.isoformat(), "trade_status": "TRADING"}
+        values = _risk_inputs(identity, quote, CUT.date(), {"trade_status": "SUSPENDED"}, ref)
+        self.assertEqual((values["limit_down"], values["limit_up"], values["trade_status"]),
+                         (7.11, 13.22, "SUSPENDED"))
+        quote.pop("limit_down")
+        values = _risk_inputs(identity, quote, CUT.date(), reference=ref)
+        self.assertEqual((values["limit_down"], values["limit_up"]), (7.25, 13.45))
+        values = _risk_inputs(identity, quote, CUT.date())
+        self.assertEqual((values["limit_down"], values["limit_up"]), (None, None))
+
+    def test_dated_bse_reference_is_in_snapshot_provenance_without_live_status(self):
+        received = CUT - timedelta(minutes=30)
+        event = CUT - timedelta(hours=5)
+        batch = RawBatch("bse-static", "bse_static_reference", "/reference", None, event, received,
+                         "SUCCESS", "bse-static-digest", "memory://archive", 1, event)
+        self.db.insert_source_batch(batch)
+        self.db.insert_security_rows([{"thscode": "920087.BJ", "name": "示例北交所股票"}],
+                                     "bse-static", "test-v1", event.isoformat())
+        self.db.conn.execute("""
+            INSERT INTO picker_bse_reference
+               (security_id,trade_date,event_time,received_at,source_batch_id,limit_up,limit_down,
+                suspension_flag,reference_status,listed_date,limit_status)
+            VALUES (?,?,?,?,?,?,?,'F','N','2022-12-07','VERIFIED')
+        """, ("920087.BJ", CUT.date().isoformat(), event.astimezone(timezone.utc).isoformat(),
+              received.astimezone(timezone.utc).isoformat(), "bse-static", 17, 9))
+        snap = build_snapshot(self.db, CUT)
+        row = next(iter(snap["securities"]))
+        self.assertEqual(snap["quality"]["official_bse_limit_count"], 1)
+        self.assertIn("bse-static", snap["source_batch_ids"])
+        self.assertEqual((row["limit_down"], row["limit_up"], row["trade_status"]), (9, 17, "UNKNOWN"))
+
+    def test_explicit_unrestricted_reference_blocks_stale_pair(self):
+        event = CUT - timedelta(hours=5)
+        reference = {"limit_down": None, "limit_up": None, "limit_status": "NO_BILATERAL_LIMIT",
+                     "event_time": event.isoformat()}
+        identity = {"valid_from": CUT.isoformat(), "limit_down": 5, "limit_up": 15}
+        older = (event - timedelta(minutes=1)).isoformat()
+        stale_quote = {"limit_down": 5.5, "limit_up": 16, "event_time": older, "received_at": older}
+        values = _risk_inputs(identity, stale_quote, CUT.date(), reference=reference)
+        self.assertEqual((values["limit_down"], values["limit_up"]), (None, None))
+        newer = CUT.isoformat()
+        current = {**stale_quote, "event_time": newer, "received_at": newer}
+        values = _risk_inputs(identity, current, CUT.date(), reference=reference)
+        self.assertEqual((values["limit_down"], values["limit_up"]), (5.5, 16))
+        uncertain = {**reference, "limit_status": "UNVERIFIED"}
+        values = _risk_inputs(identity, stale_quote, CUT.date(), reference=uncertain)
+        self.assertEqual((values["limit_down"], values["limit_up"]), (5.5, 16))

@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh Beijing Stock Exchange reference data and resume any outstanding codes
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:40:00 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 10:15:00 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 12:30:00 Asia/Shanghai
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -30,6 +30,9 @@ def main(argv=None):
     sub.add_parser("picker-sse-risk", help="capture current public SSE adverse stock status")
     sub.add_parser("picker-szse-halts", help="capture current public SZSE suspension evidence")
     sub.add_parser("picker-bse-halts", help="capture current public BSE suspension evidence")
+    bse_ref = sub.add_parser("picker-bse-reference", help="archive official BSE daily stock price limits")
+    bse_ref.add_argument("--codes", help="optional comma-separated qualified BSE A-share codes")
+    bse_ref.add_argument("--trade-date", help="Shanghai trading date (YYYY-MM-DD)")
     industry = sub.add_parser("picker-industry-refresh", help="archive verified current Fuyao industry mappings")
     industry.add_argument("--codes", help="comma-separated A-share codes, or use the stored security roster")
     lp = sub.add_parser("limit-stats"); lp.add_argument("--trade-date")
@@ -121,6 +124,13 @@ def main(argv=None):
             result = refresh(store, datetime.now(SHANGHAI).date(), raw_dir=settings.raw_data_dir)
             print(json.dumps(result, ensure_ascii=False))
             return {"SUCCESS": 0, "PARTIAL": 3, "FAILED": 2}.get(result["status"], 2)
+        elif args.command == "picker-bse-reference":
+            from .data.bse_reference import refresh_bse_reference
+            result = refresh_bse_reference(settings, store,
+                                           codes=args.codes.split(",") if args.codes else None,
+                                           trade_date=args.trade_date)
+            print(json.dumps(result, ensure_ascii=False))
+            return {"SUCCESS": 0, "SKIPPED": 0, "PARTIAL": 3, "FAILED": 2}.get(result["status"], 2)
         elif args.command == "picker-industry-refresh":
             from .data.industry_refresh import refresh_industries
             result = refresh_industries(settings, store, codes=args.codes.split(",") if args.codes else None)

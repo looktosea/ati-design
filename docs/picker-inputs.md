@@ -60,7 +60,9 @@ python3 -m ati.data.daily_refresh
 
 `python3 -m ati picker-sse-risk` 可手动归档上交所主板和科创板风险警示、退市整理及近 45 日可查的股票停牌。更早开始的长期停牌可能超出查询范围。工作日 14:00、14:24 的采集任务在行情入库后追加采集。策略读取截点前已收到的当日记录。警示与退市整理分别作为明确风险处理，具有明确交易时段的停牌只在该时段生效。风险输入会在收盘失效。部分失败会保留已核实的来源和未成功的栏目，行情抓取按自己的结果记录。
 
-港交所互联互通文档描述交易规则和持牌行情分发。TickFlow 免费标的元数据虽提供每日更新的涨跌停价，接口契约缺少价格所属交易日和更新时点。当前已核验的公开来源可提供上交所部分个股的明确风险和停牌证据。逐股涨跌停价、正常交易状态和完整风险审查仍需带所属时点的经核验数据。未列入警示或停牌名单的证券继续按其已验证字段判断。
+港交所互联互通文档描述交易规则和持牌行情分发。TickFlow 免费标的元数据虽提供每日更新的涨跌停价，接口契约缺少价格所属交易日和更新时点。上交所部分个股有明确风险和停牌证据，北交所股票日静态资料可验证适用的当日涨跌停价。其他市场仍需核验逐股限价。未列入警示或停牌名单的证券继续按其已验证字段判断。
+
+`python3 -m ati picker-bse-reference` 按本地北交所证券清单归档官网单股资料中的交易日、更新时刻、涨跌停价和停牌标志。可用 `--codes 920087.BJ,920002.BJ` 核验指定股票。盘前采集后可续做未完成的代码。日初状态保留作参考，尾盘可交易性以决策截点前的有效证据判断。 [北交所股票行情](https://www.bse.cn/nq/quotation.html) [交易支持平台数据接口规范](https://www.bse.cn/uploads/6/file/public/202209/20220902201701_kas8vw9r25.pdf)
 
 [上交所风险警示板](https://www.sse.com.cn/disclosure/listedinfo/riskplate/) · [科创板风险提示](https://star.sse.com.cn/disclosure/listedinfo/starriskplate/) · [上交所停复牌信息](https://www.sse.com.cn/disclosure/dealinstruc/suspension/stock/) · [TickFlow OpenAPI](https://docs.tickflow.org/zh-Hans/api-reference/openapi.json)
 
