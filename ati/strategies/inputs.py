@@ -125,16 +125,21 @@ def risk_checks(sec, policy):
     """Return readiness and the first hard exclusion, if any."""
     limits = (number(sec.get("limit_down")), number(sec.get("limit_up")))
     price = sec["price"]
+    if sec.get("is_st") in (True, 1) or sec.get("trade_status") == "SUSPENDED":
+        return True, "风险证券或停牌"
+    risk = sec.get("risk_status")
+    if isinstance(risk, str) and risk in {
+        "HIGH", "DELISTING", "FRAUD", "ILLEGAL", "DETERIORATION", "DELISTING_RISK", "BLOCKED",
+    }:
+        return True, "重大风险事件"
     if sec.get("is_st") not in (False, True) or sec.get("trade_status") in (None, "", "UNKNOWN"):
         return False, "缺少证券状态"
-    if sec["is_st"] or sec["trade_status"] != "TRADING":
+    if sec["trade_status"] != "TRADING":
         return True, "风险证券或停牌"
     if price is None or any(value is None for value in limits) or not 0 < limits[0] < limits[1]:
         return False, "缺少有效行情或涨跌停价"
     if price <= limits[0] or price >= limits[1]:
         return True, "价格触及涨跌停"
-    if sec.get("risk_status") in {"HIGH", "DELISTING", "FRAUD", "ILLEGAL", "DETERIORATION", "DELISTING_RISK", "BLOCKED"}:
-        return True, "重大风险事件"
     conditions = policy["risk"]
     daily = sec["daily"]
     if len(daily) < max(conditions["minimum_trade_age"], conditions["turnover_window"]):

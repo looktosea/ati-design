@@ -6,6 +6,20 @@ ATI 的分钟采集独立于报价采集和推荐发布。实时服务使用 Tus
 
 BaoStock 是可选的沪深历史来源，使用其公开 Python SDK 的匿名登录和原始价分钟 K 线接口。此适配器只查询沪深股票。当前 VPS 匿名登录曾出现 `10002007` 网络接收错误，之后成功读取 `600000.SH` 和 `000001.SZ` 在 2026-12-18 的各 48 根原生 5 分钟线和各 4 根原生 60 分钟线。公开证券目录查询北交所样本方大新材返回空结果，北交所分钟数据仍未验证。米筐 RQData 是另一种受权方案，官方说明提供历史及实时 A 股分钟线，需确认北交所覆盖及账号权限。 [BaoStock SDK](https://pypi.org/project/baostock/) [BaoStock 沪深股票代码](https://www.baostock.com/mainContent?file=stockBasic.md) [RQData 文档](https://www.ricequant.com/doc/rqdata/python/)
 
+## 盘中分钟源验收
+
+当前可用的扶摇行情快照、BaoStock 历史 K 线和策略分钟线各有独立用途。快照只提供采集时刻的观测值，历史回补保留当次实际接收时刻。BR、OR、DV 当轮所需的尾盘 K 线要由有权使用的盘中分钟源提供，并在该轮截点前收到。
+
+| 盘中方案 | 文档能力 | 本项目实测状态 |
+| --- | --- | --- |
+| [Tushare 实时分钟](https://tushare.pro/document/2?doc_id=374) | 原生闭合 K 线，支持 5/15/60 分钟。每次最多 1,000 条，可请求多股，单位为股和人民币元。 | ATI 已有适配器。需开通“A股分钟RT”。沪深北实际覆盖率、权限与截点前到达率待验证。 |
+| [TickFlow 标的池分钟线](https://docs.tickflow.org/zh-hans/api-reference/k%E7%BA%BF%E6%95%B0%E6%8D%AE/%E6%8C%89%E6%A0%87%E7%9A%84%E6%B1%A0%E6%9F%A5%E8%AF%A2%E6%9C%80%E6%96%B0%E4%BA%A4%E6%98%93%E6%97%A5%E7%9A%84%E5%88%86%E9%92%9Fk%E7%BA%BF%EF%BC%88%E6%A0%87%E7%9A%84%E6%B1%A0%E6%97%A5%E5%86%85%E5%88%86%E6%97%B6%EF%BC%89.md) | `CN_Equity_A` 对应沪深京。一次按标的池返回今日 OHLCV、成交额和毫秒时间戳，需相应盘中标的池权限。 | 该公开免费端点提供日线和标的信息。盘中分钟标的池接口需单独开通权限，本项目暂无已授权的 Key。 |
+| [KlineShare 全市场分钟 K](https://data.klineshare.cn/docs/market/#market-kline-v2) | gzip 全市场原生 1 分钟 OHLCV，每只最多最近 5 根，支持沪深北。采集完整连续的真 1 分钟棒后可合成 5/15 分钟棒。 | 需独立开通 `market_kline_v2` 与 API Key。本环境未实测。 |
+| [迅投 XtQuant](https://dict.thinktrader.net/nativeApi/code_examples.html?id=7zqjlm) | 持有权限的 MiniQMT 或 Token 可通过 `get_full_kline` 取得最新交易日 K 线。文档样例为 VIP 开启 SH/SZ/BJ 行情镜像。 | 当前未配置获授权的行情网关。 |
+| [通达信 TdxAiData](https://help.tdx.com.cn/quant/docs/markdown/mindoc-1hjbgqpdhv114.html) | Linux 可接入付费独立数据接口。K 线支持批量代码和 1/5/15/60 分钟。个股量为股，额为万元，入库时须换为人民币元。客户端普通 Level 2 的分钟对齐下载限盘后，专业版才支持盘中。 | 当前未配置数据服务 Key。需实测北交所样本、整池规模及当前闭合分钟的可用性。 [K 线字段及客户端限制](https://help.tdx.com.cn/quant/docs/markdown/mindoc-1ctuhthaq5qmg/mindoc-1h10g60jt68sc.html) |
+
+拿到授权后，先使用 `600000.SH`、`000001.SZ`、`920163.BJ` 核对三个市场。确认时间戳代表 K 线开始或结束、OHLC、成交量单位和成交额单位。按标的池试采时记录每个交易所的预期数、实际收到的闭合 K 线数及接收延迟。只有真实完整区间可以合成更大周期。各轮严格按实际接收时间判断行是否可见。已有权限的个人研究客户端若能导出原生分钟线，可经 `python3 -m ati picker-ingest` 按现有 JSONL 契约导入，并保留真实接收时间。盘后下载的数据只在接收之后可见。 [JSONL 行情输入](picker-inputs.md)
+
 ## 小样本验证
 
 凭据通过环境注入。探测只使用配置的接口和账号权限。

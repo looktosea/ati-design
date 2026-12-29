@@ -11,6 +11,7 @@ from statistics import mean
 from ..adapters.fuyao import _items
 from .asof import SHANGHAI, complete_bars, eligible, timestamp
 from .intraday_collector import DEFAULT_BENCHMARK, quote_point
+from .sse_risk import load_exchange_risk
 
 MINIMUM_DAILY_HISTORY = 250
 MINIMUM_COVERAGE = .95
@@ -308,7 +309,7 @@ def _needs_history(identity, sessions):
     return min(MINIMUM_DAILY_HISTORY, sum(day >= listed[:10] for day in sessions)) if isinstance(listed, str) and listed else min(MINIMUM_DAILY_HISTORY, len(sessions))
 
 
-def _risk_inputs(identity, quote, day):
+def _risk_inputs(identity, quote, day, official=None):
     values = {}
     observed_today = timestamp(identity["valid_from"]).astimezone(SHANGHAI).date() == day
     for key in ("trade_status", "risk_status", "is_st", "limit_up", "limit_down"):
@@ -316,6 +317,13 @@ def _risk_inputs(identity, quote, day):
         if value is None and (observed_today or key in {"risk_status", "is_st"}):
             value = identity.get(key)
         values[key] = value
+    if official:
+        if official.get("trade_status") == "SUSPENDED":
+            values["trade_status"] = "SUSPENDED"
+        if official.get("is_st"):
+            values["is_st"] = True
+        if official.get("risk_status") and values["risk_status"] not in ("FRAUD", "ILLEGAL"):
+            values["risk_status"] = official["risk_status"]
     return values
 
 
@@ -326,10 +334,10 @@ def _industry_id(sid, identity, memberships, industry_points):
     )
 
 
-def _context_coverage(identities, quotes, memberships, index_points, market, day, cutoff):
+def _context_coverage(identities, quotes, memberships, index_points, market, day, cutoff, official_risks):
     trade_status = limit_prices = risk_reviews = industry_links = industry_quotes = 0
     for sid, identity in identities.items():
-        values = _risk_inputs(identity, quotes.get(sid, {}), day)
+        values = _risk_inputs(identity, quotes.get(sid, {}), day, official_risks.get(sid))
         if values["trade_status"] not in (None, "", "UNKNOWN") and values["is_st"] in (True, False):
             trade_status += 1
         lower, upper = values["limit_down"], values["limit_up"]
@@ -364,6 +372,7 @@ def _context_coverage(identities, quotes, memberships, index_points, market, day
         "trade_status_count": trade_status,
         "limit_prices_count": limit_prices,
         "risk_review_count": risk_reviews,
+        "official_exchange_risk_count": sum(sid in official_risks for sid in identities),
         "industry_membership_count": industry_links,
         "industry_quote_count": industry_quotes,
         "benchmark_quote_count": benchmark_quote,
@@ -374,7 +383,7 @@ def _context_coverage(identities, quotes, memberships, index_points, market, day
 
 class SecurityInputs:
     """Stream one security's history at a time, retaining shared industry series only."""
-    def __init__(self, conn, cutoff, identities, memberships, points, sessions):
+    def __init__(self, conn, cutoff, identities, memberships, points, sessions, official_risks=None):
         self.conn = conn
         self.cutoff = cutoff
         self.day = cutoff.astimezone(SHANGHAI).date()
@@ -382,6 +391,7 @@ class SecurityInputs:
         self.memberships = memberships
         self.points = points
         self.sessions = sessions
+        self.official_risks = official_risks or {}
 
     def __len__(self):
         return len(self.identities)
@@ -398,7 +408,7 @@ class SecurityInputs:
                 sectors[industry_id] = _bars(self.conn, industry_id, self.day, self.cutoff, is_index=True)
             sector = sectors.get(industry_id, {})
             history = _bars(self.conn, sid, self.day, self.cutoff)
-            risk = _risk_inputs(identity, quote, self.day)
+            risk = _risk_inputs(identity, quote, self.day, self.official_risks.get(sid))
             identity = {**identity, **risk}
             for key, value in risk.items():
                 if value is None:
@@ -491,6 +501,8 @@ def build_snapshot(store, decision_cutoff, *, mode="REPLAY", scope_id=None):
         identities = {sid: row for sid, row in identities.items() if sid in verified_symbols}
     memberships, membership_sources = _memberships(conn, cutoff)
     batch_ids.update(membership_sources)
+    official_risks, risk_sources = load_exchange_risk(conn, cutoff)
+    batch_ids.update(risk_sources)
     batch_ids.update(row["source_batch_id"] for row in identities.values() if row.get("source_batch_id"))
     calendar = conn.execute("""
         SELECT c.trade_date, c.source_batch_id FROM trading_calendar c
@@ -541,7 +553,7 @@ def build_snapshot(store, decision_cutoff, *, mode="REPLAY", scope_id=None):
                "fresh_quote_count": len(current_quotes), "daily_ready_count": history_ready,
                "minimum_daily_sessions": MINIMUM_DAILY_HISTORY, "minimum_coverage": MINIMUM_COVERAGE,
                **_context_coverage(identities, current_quotes, memberships, points["INDEX"], market,
-                                   local_day, cutoff)}
+                                   local_day, cutoff, official_risks)}
     return {"decision_cutoff": cutoff.isoformat(), "mode": mode, "scope_id": explicit_scope,
             "universe_scope": explicit_scope, "quality": quality, "source_batch_ids": sorted(batch_ids),
-            "market": market, "securities": SecurityInputs(conn, cutoff, identities, memberships, points, sessions)}
+            "market": market, "securities": SecurityInputs(conn, cutoff, identities, memberships, points, sessions, official_risks)}

@@ -27,6 +27,9 @@ def main(argv=None):
     csi.add_argument("--start", help="first Shanghai date (YYYY-MM-DD)")
     csi.add_argument("--end", help="last completed Shanghai date (YYYY-MM-DD)")
     csi.add_argument("--recent-days", type=int, default=550, help="lookback when --start is omitted")
+    sub.add_parser("picker-sse-risk", help="capture current public SSE adverse stock status")
+    sub.add_parser("picker-szse-halts", help="capture current public SZSE suspension evidence")
+    sub.add_parser("picker-bse-halts", help="capture current public BSE suspension evidence")
     industry = sub.add_parser("picker-industry-refresh", help="archive verified current Fuyao industry mappings")
     industry.add_argument("--codes", help="comma-separated A-share codes, or use the stored security roster")
     lp = sub.add_parser("limit-stats"); lp.add_argument("--trade-date")
@@ -105,6 +108,19 @@ def main(argv=None):
             result = refresh_csi_history(settings, store, start=args.start, end=args.end, recent_days=args.recent_days)
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result["status"] == "SUCCESS" else 3
+        elif args.command == "picker-sse-risk":
+            from .data.sse_risk import capture_sse_risk
+            result = capture_sse_risk(settings, store)
+            print(json.dumps(result, ensure_ascii=False))
+            return {"SUCCESS": 0, "PARTIAL": 3, "FAILED": 2}[result["status"]]
+        elif args.command in {"picker-szse-halts", "picker-bse-halts"}:
+            from datetime import datetime
+            from .data.asof import SHANGHAI
+            from .data.szse_bse_halt import refresh_bse_halts, refresh_szse_halts
+            refresh = refresh_szse_halts if args.command == "picker-szse-halts" else refresh_bse_halts
+            result = refresh(store, datetime.now(SHANGHAI).date(), raw_dir=settings.raw_data_dir)
+            print(json.dumps(result, ensure_ascii=False))
+            return {"SUCCESS": 0, "PARTIAL": 3, "FAILED": 2}.get(result["status"], 2)
         elif args.command == "picker-industry-refresh":
             from .data.industry_refresh import refresh_industries
             result = refresh_industries(settings, store, codes=args.codes.split(",") if args.codes else None)

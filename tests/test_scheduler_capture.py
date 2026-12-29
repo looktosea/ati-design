@@ -48,15 +48,17 @@ class SchedulerCaptureTest(TestCase):
         self.assertEqual({minute: slot.minute for minute, slot in actual.items() if slot},
                          {0: 0, **{minute: minute + 1 for minute in range(4, 50, 5)}})
 
+    @patch("ati.data.szse_bse_halt.refresh_szse_halts", return_value={"status": "SUCCESS"})
     @patch("ati.scheduler.run_picker")
     @patch("ati.scheduler.collect_intraday", return_value={"status": "SUCCESS"})
-    def test_capture_only_is_idempotent_and_never_runs_picker(self, capture, picker):
+    def test_capture_only_is_idempotent_and_never_runs_picker(self, capture, picker, risk):
         result = run_due(self.settings, self.store, signals=False)
-        self.assertEqual([row["status"] for row in result], ["SUCCESS"])
+        self.assertEqual([row["status"] for row in result], ["SUCCESS", "SUCCESS"])
         self.assertEqual(result[0]["scheduled_at"], local(14, 50).astimezone(timezone.utc).isoformat())
         self.assertEqual(run_due(self.settings, self.store, signals=False), [])
         capture.assert_called_once_with(self.settings, self.store, local(14, 50))
         picker.assert_not_called()
+        risk.assert_called_once()
 
     @patch("ati.scheduler.collect_intraday")
     def test_historical_or_cross_minute_invocation_never_fills_capture(self, capture):
@@ -76,8 +78,9 @@ class SchedulerCaptureTest(TestCase):
         self.assertEqual(result[0]["status"], "MISSED")
         capture.assert_not_called()
 
+    @patch("ati.data.szse_bse_halt.refresh_szse_halts", return_value={"status": "SUCCESS"})
     @patch("ati.scheduler.collect_intraday", return_value={"status": "SUCCESS"})
-    def test_capture_proceeds_while_prior_signal_is_still_running(self, capture):
+    def test_capture_proceeds_while_prior_signal_is_still_running(self, capture, risk):
         for minute in (30, 35, 40):
             cutoff = local(14, minute).astimezone(timezone.utc).isoformat()
             job, _ = self.store.begin_job("scheduled_picker", f"picker-signal:{cutoff}")
@@ -135,3 +138,27 @@ class SchedulerCaptureTest(TestCase):
         self.assertEqual([call.args[1] for call in picker.call_args_list], cutoffs)
         self.assertEqual(run_due(self.settings, self.store, local(15, 0, 10), capture=False), [])
         capture.assert_not_called()
+
+    @patch("ati.scheduler.capture_sse_risk", side_effect=TimeoutError)
+    @patch("ati.scheduler.collect_intraday", return_value={"status": "SUCCESS"})
+    def test_sse_risk_failure_leaves_quote_capture_successful_and_bounded(self, quotes, risk):
+        Clock.moment = local(14, 24, 5)
+        results = run_due(self.settings, self.store, signals=False)
+        self.assertEqual([(row["job"], row["status"]) for row in results],
+                         [("picker_capture", "SUCCESS"), ("picker_sse_risk", "FAILED")])
+        self.assertEqual(run_due(self.settings, self.store, signals=False), [])
+        quotes.assert_called_once()
+        risk.assert_called_once()
+
+    @patch("ati.data.szse_bse_halt.refresh_bse_halts", return_value={"status": "SUCCESS"})
+    @patch("ati.data.szse_bse_halt.refresh_szse_halts", return_value={"status": "SUCCESS"})
+    @patch("ati.scheduler.collect_intraday", return_value={"status": "SUCCESS"})
+    def test_suspension_sources_are_staggered_after_quote_capture(self, quote, szse, bse):
+        for minute, expected in ((29, "picker_szse_halts"), (9, "picker_bse_halts")):
+            Clock.moment = local(14, minute, 5)
+            result = run_due(self.settings, self.store, signals=False)
+            self.assertEqual([row["job"] for row in result], ["picker_capture", expected])
+        day = local(14, 4, 5).date()
+        szse.assert_called_once_with(self.store, day, raw_dir=self.settings.raw_data_dir)
+        bse.assert_called_once_with(self.store, day, raw_dir=self.settings.raw_data_dir)
+        self.assertEqual(quote.call_count, 2)

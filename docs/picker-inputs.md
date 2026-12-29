@@ -55,3 +55,13 @@ python3 -m ati.data.daily_refresh
 第一条命令验证指定证券、基准及数据库连接。第二条刷新全市场股票、行业指数、基准和交易日历。默认首次回看 550 个自然日，已完成覆盖的股票和指数跳过拉取。持续缺口使用检查点保留并陆续补查，避免每天重取整段历史。提供 `--start` 可以显式重查指定窗口。每请求最多 10 个代码。更新保留实际接收时间及原始批次，回放时可见当时已经收到的版本。每日缺失及停牌可能都表现为当天未返回记录，命令保留缺口。未解决的缺口返回 `PARTIAL` 或 `FAILED` 并输出示例及非零退出码，下一次可继续补齐。配置样例位于 `scripts/systemd`。工作日于北京时间 16:15 刷新并于 08:15 补跑，续做尚未完成的请求。补跑继续沿用检查点。systemd 将 `PARTIAL`（退出码 3）记为任务已执行，缺口仍见日志。命令行保留退出码 3，`FAILED`（退出码 2）及其他执行错误仍标记为服务失败。以现有部署用户、仓库目录及环境文件路径替换样例值。首次全量可能触发服务商日额度，使用 `--max-batches` 分段并查看报告。
 
 [Fuyao 批量日 K](https://fuyao.aicubes.cn/docs/mcp/tools/get_a_share_prices_historical_batch/) · [Fuyao 指数日 K](https://fuyao.aicubes.cn/docs/api-reference/a-share-index/#指数批量历史-k-线) · [Fuyao 日历](https://fuyao.aicubes.cn/docs/api-reference/calendar/)
+
+### 上交所公开风险与停牌证据
+
+`python3 -m ati picker-sse-risk` 可手动归档上交所主板和科创板风险警示、退市整理及近 45 日可查的股票停牌。更早开始的长期停牌可能超出查询范围。工作日 14:00、14:24 的采集任务在行情入库后追加采集。策略读取截点前已收到的当日记录。警示与退市整理分别作为明确风险处理，具有明确交易时段的停牌只在该时段生效。风险输入会在收盘失效。部分失败会保留已核实的来源和未成功的栏目，行情抓取按自己的结果记录。
+
+港交所互联互通文档描述交易规则和持牌行情分发。TickFlow 免费标的元数据虽提供每日更新的涨跌停价，接口契约缺少价格所属交易日和更新时点。当前已核验的公开来源可提供上交所部分个股的明确风险和停牌证据。逐股涨跌停价、正常交易状态和完整风险审查仍需带所属时点的经核验数据。未列入警示或停牌名单的证券继续按其已验证字段判断。
+
+[上交所风险警示板](https://www.sse.com.cn/disclosure/listedinfo/riskplate/) · [科创板风险提示](https://star.sse.com.cn/disclosure/listedinfo/starriskplate/) · [上交所停复牌信息](https://www.sse.com.cn/disclosure/dealinstruc/suspension/stock/) · [TickFlow OpenAPI](https://docs.tickflow.org/zh-Hans/api-reference/openapi.json)
+
+深交所和北交所的手动命令为 `python3 -m ati picker-szse-halts` 和 `python3 -m ati picker-bse-halts`。定时任务分散在 14:29、14:39、14:49 和 14:09、14:19 的行情采集后。深交所采集明确公告的盘中临停时间，北交所采集明确公告的全天停牌。两者均继续使用同日已经收到且仍在有效期内的记录。

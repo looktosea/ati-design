@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime, time, timedelta, timezone
 from hashlib import sha256
+import sqlite3
 
 from .data.asof import timestamp
 from .data.intraday_collector import collect_intraday
+from .data.sse_risk import capture_sse_risk
 from .picker import run_picker
 
 
@@ -79,6 +81,39 @@ def _attempt_capture(settings, store, local):
     return [result]
 
 
+def _attempt_exchange_risk(settings, store, local):
+    # Stagger the public feeds across existing quote capture slots.
+    jobs = {0: "sse_risk", 24: "sse_risk", 29: "szse_halts", 39: "szse_halts", 49: "szse_halts",
+            9: "bse_halts", 19: "bse_halts"}
+    name = jobs.get(local.minute) if local.hour == 14 else None
+    if name is None or _capture_slot(local) != _capture_slot(datetime.now(settings.timezone)):
+        return []
+    key = f"picker-{name}:{local.date()}:{local.minute}"
+    job = f"picker_{name}"
+    try:
+        job_id = _claim_job(store, job, key)
+    except sqlite3.Error as exc:
+        return [{"status": "FAILED", "error_code": type(exc).__name__, "job": job}]
+    if not job_id:
+        return []
+    try:
+        if name == "sse_risk":
+            capture = capture_sse_risk(settings, store)
+        else:
+            from .data.asof import SHANGHAI
+            from .data.szse_bse_halt import refresh_bse_halts, refresh_szse_halts
+            refresh = refresh_szse_halts if name == "szse_halts" else refresh_bse_halts
+            capture = refresh(store, local.astimezone(SHANGHAI).date(), raw_dir=settings.raw_data_dir)
+    except Exception as exc:
+        capture = {"status": "FAILED", "error_code": type(exc).__name__}
+    result = {**capture, "job_run_id": job_id, "job": job}
+    try:
+        store.finish_job(job_id, result["status"], result)
+    except sqlite3.Error as exc:
+        result["job_record_error"] = type(exc).__name__
+    return [result]
+
+
 def _attempt_signals(settings, store, local, *, actual_clock):
     results = []
     for cutoff_local in due_cutoffs(settings, local):
@@ -114,6 +149,8 @@ def run_due(settings, store, now=None, *, capture=True, signals=True):
     if not _calendar_is_open(store, local.date().isoformat()):
         return []
     results = _attempt_capture(settings, store, local) if capture else []
+    if capture and not any(row["status"] == "MISSED" for row in results):
+        results.extend(_attempt_exchange_risk(settings, store, local))
     if signals:
         results.extend(_attempt_signals(settings, store, local, actual_clock=now is None))
     return results

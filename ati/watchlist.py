@@ -17,7 +17,7 @@ OBSERVATION_PERIOD = timedelta(days=30)
 QUALITY_COUNTERS = (
     "count", "universe_size", "expected_equities", "fresh_quote_count",
     "daily_ready_count", "minimum_daily_sessions", "minimum_coverage",
-    "trade_status_count", "limit_prices_count", "risk_review_count",
+    "trade_status_count", "limit_prices_count", "risk_review_count", "official_exchange_risk_count",
     "industry_membership_count", "industry_quote_count",
     "benchmark_quote_count", "benchmark_daily_count",
 )
