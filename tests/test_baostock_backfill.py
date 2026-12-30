@@ -278,3 +278,97 @@ class BaoStockWorkerTests(TestCase):
                 self.assertEqual(_prune_after_backfill(self.store, 0, now=NOW, low_space=True)["5m"], 1)
         remaining = self.store.conn.execute("SELECT bar_start,source FROM picker_bar").fetchall()
         self.assertEqual({tuple(row) for row in remaining}, {(expired, "astock"), (recent, SOURCE)})
+
+
+class BaoStockRepairTests(TestCase):
+    def setUp(self):
+        from ati.data.baostock_repair import run_repair
+        self.run_repair = run_repair
+        directory = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict("os.environ", {"ATI_BAOSTOCK_LOCK": f"{directory}/repair.lock"}))
+        self.enterContext(patch("ati.data.baostock_backfill.sleep"))
+        self.store = self.enterContext(closing(Store(f"sqlite:///{directory}/repair.db")))
+        self.store.migrate()
+        self.day = NOW.date()
+        self.clock = NOW + timedelta(days=1)
+        self.store.insert_calendar_rows([self.day.isoformat()], None)
+        self.sid = CODES[0]
+        self.archive = Archive(self.clock - timedelta(seconds=1))
+
+    def seed(self, *, daily_volume=1000, missing_label="14:35:00"):
+        from ati.data.ingest import _bar, _common
+        from ati.data.minute_refresh import _bar_end, _normalize, _store_batch
+
+        rows, _ = Archive().historical_bars(self.sid, 5, self.day, self.day, 5)
+        bars = [_normalize(row, 5, _bar_end(row), NOW, SOURCE) for row in rows
+                if not row["time"].endswith(missing_label)]
+        close = NOW.replace(hour=15, minute=0)
+        bars.append(_bar(_common({
+            "security_id": self.sid, "source": "test-daily", "timeframe": "1d", "is_complete": True,
+            "bar_start": close.replace(hour=9, minute=30).isoformat(), "bar_end": close.isoformat(),
+            "event_time": close.isoformat(), "received_at": NOW.isoformat(),
+            "open": 10, "high": 10.1, "low": 9.9, "close": 10,
+            "volume_shares": daily_volume, "turnover_cny": daily_volume * 10,
+        }, NOW)))
+        _store_batch(self.store.conn, bars)
+
+    def repair(self, **options):
+        return self.run_repair(self.store, self.archive, day=self.day, symbols=[self.sid],
+                               clock=lambda: self.clock, **options)
+
+    def test_repairs_only_missing_native_windows_with_real_receipt_and_idempotently(self):
+        self.seed()
+        result = self.repair()
+        self.assertEqual(result["this_run"]["inserted"], 2)
+        self.assertEqual(result["quota"]["reserved_requests"], 4)
+        self.assertEqual([call[1] for call in self.archive.calls], [15, 60])
+        bars = list(self.store.conn.execute("""
+            SELECT timeframe, bar_end, received_at, source FROM picker_bar
+            WHERE timeframe IN ('15m', '60m') ORDER BY timeframe
+        """))
+        self.assertEqual([tuple(row) for row in bars], [
+            ("15m", timestamp(NOW.replace(hour=14, minute=45)).isoformat(), timestamp(self.archive.receipt).isoformat(), SOURCE),
+            ("60m", timestamp(NOW.replace(hour=15, minute=0)).isoformat(), timestamp(self.archive.receipt).isoformat(), SOURCE),
+        ])
+        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM picker_bar WHERE timeframe='5m'").fetchone()[0], 47)
+        self.assertEqual(self.repair()["this_run"], {})
+        self.assertEqual(len(self.archive.calls), 2)
+
+    def test_skips_zero_daily_trade_and_quarantines_inconsistent_native_response(self):
+        self.seed(daily_volume=0)
+        self.assertEqual(self.repair()["this_run"], {})
+        self.assertEqual(self.archive.calls, [])
+        self.store.conn.execute("DELETE FROM picker_bar")
+        self.store.conn.commit()
+        self.seed()
+
+        original = self.archive.historical_bars
+        def query(*args):
+            rows, receipt = original(*args)
+            if args[1] == 15:
+                for row in rows:
+                    row["amount"] = 5000
+            return rows, receipt
+
+        self.archive.historical_bars = query
+        first = self.repair(max_requests=1)
+        self.assertEqual(first["reason"], "INVOCATION_REQUEST_LIMIT")
+        self.assertEqual(first["this_run"]["unfilled_windows"], 1)
+        self.assertEqual(first["last_completed"], self.sid + ":15")
+        second = self.repair(start_after=first["last_completed"])
+        self.assertEqual(second["this_run"]["inserted"], 1)
+        self.assertEqual([call[1] for call in self.archive.calls], [15, 60])
+
+    def test_uses_shared_restriction_cooldown(self):
+        self.seed()
+        def restricted(*args):
+            raise MinuteProviderError("BAOSTOCK_QUERY_10001011")
+        self.archive.historical_bars = restricted
+        first = self.repair()
+        self.assertEqual(first["reason"], "BAOSTOCK_QUERY_10001011")
+        self.assertIsNone(first["last_completed"])
+        self.clock += timedelta(hours=4)
+        self.archive = Archive()
+        second = self.repair()
+        self.assertEqual(second["reason"], first["reason"])
+        self.assertEqual(self.archive.calls, [])

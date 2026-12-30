@@ -466,9 +466,15 @@ def main():
     parser.add_argument("--wall-seconds", type=float, default=520)
     parser.add_argument("--warmup-days", type=int, default=54)
     parser.add_argument("--status", action="store_true")
+    parser.add_argument("--repair-date", type=date.fromisoformat, help="repair native 15m/60m gaps for an explicit date and symbol list")
+    parser.add_argument("--start-after", help="repair continuation cursor returned as last_completed")
     parser.add_argument("--allow-market-hours", action="store_true", help="allow a bounded inspection during market hours")
     parser.add_argument("--prune", action="store_true", help="remove expired minute data in bounded batches")
     args = parser.parse_args()
+    if args.repair_date and (not args.symbols or args.status or args.prune or args.allow_market_hours):
+        parser.error("--repair-date requires --symbols and runs off-market without --status or --prune")
+    if args.start_after and not args.repair_date:
+        parser.error("--start-after requires --repair-date")
     settings = load_settings()
     with closing(Store(settings.database_url)) as store:
         store.migrate()
@@ -481,10 +487,15 @@ def main():
                 print(json.dumps({"status": "BLOCKED", "reason": "BAOSTOCK_SDK_NOT_INSTALLED"}))
                 return 1
             client = BaoStockHistoryClient(baostock, gap=args.gap)
-            result = run_worker(store, client, symbols=args.symbols.split(",") if args.symbols else None,
-                                daily_limit=args.daily_limit, gap=args.gap, max_requests=args.max_requests,
-                                wall_seconds=args.wall_seconds, warmup_days=args.warmup_days,
-                                allow_market_hours=args.allow_market_hours)
+            budget = dict(daily_limit=args.daily_limit, gap=args.gap, max_requests=args.max_requests,
+                          wall_seconds=args.wall_seconds)
+            if args.repair_date:
+                from .baostock_repair import run_repair
+                result = run_repair(store, client, day=args.repair_date, symbols=args.symbols.split(","),
+                                    start_after=args.start_after, **budget)
+            else:
+                result = run_worker(store, client, symbols=args.symbols.split(",") if args.symbols else None,
+                                    warmup_days=args.warmup_days, allow_market_hours=args.allow_market_hours, **budget)
             inserted = result.get("this_run", {}).get("inserted", 0)
             low_space = result.get("reason") == "MINUTE_STORAGE_LOW"
             if args.prune and (inserted or low_space):
