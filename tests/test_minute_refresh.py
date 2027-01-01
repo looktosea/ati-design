@@ -92,6 +92,24 @@ class MinuteTests(TestCase):
         self.assertFalse(late["observations"][SYMBOLS[0]]["on_time"])
         self.assertEqual(self.records(), [])
 
+    def test_probe_accepts_real_decision_at_next_bar_boundary(self):
+        feed = Feed()
+        end = LIVE.replace(minute=25)
+        cutoff = LIVE.replace(minute=30)
+        feed.receipt = cutoff
+        result = probe_minutes(feed, symbols=SYMBOLS, minutes=5, end=end, cutoff=cutoff, now=cutoff)
+        self.assertEqual(result["status"], "SUCCESS")
+
+        feed.closed_bars = lambda symbols, *_: (
+            [detail(sid, "2026-12-18 14:15:00") for sid in symbols], cutoff
+        )
+        result = probe_minutes(feed, symbols=SYMBOLS, minutes=15, end=end.replace(minute=15),
+                               cutoff=cutoff, now=cutoff)
+        self.assertEqual(result["status"], "SUCCESS")
+        with self.assertRaises(ValueError):
+            probe_minutes(feed, symbols=SYMBOLS, minutes=15, end=end.replace(hour=11, minute=30),
+                          cutoff=end.replace(hour=11, minute=31), now=cutoff)
+
     def test_live_requests_observe_300_symbol_provider_limit(self):
         feed = Feed()
         symbols = [f"{code:06d}.SZ" for code in range(301)]

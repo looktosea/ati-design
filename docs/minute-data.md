@@ -28,7 +28,7 @@ BaoStock 是可选的沪深历史来源，使用其公开 Python SDK 的匿名�
 
 ```sh
 python3 -m ati.data.minute_refresh probe --minutes 5 \
-  --bar-end 2026-12-18T14:45:00+08:00 --cutoff 2026-12-18T14:46:00+08:00
+  --bar-end 2026-12-18T14:25:00+08:00 --cutoff 2026-12-18T14:30:00+08:00
 ```
 
 ```sh
@@ -74,3 +74,16 @@ python3 -m ati.data.baostock_backfill --repair-date 2026-12-29 --symbols 000837.
 ```
 
 达到运行预算时，可用相同日期和标的列表追加 `--start-after`，参数取返回的 `last_completed`。重复核查时无需指定游标，已验证并入库的窗口会被跳过。
+
+## 可选迅投网关
+
+迅投收集器使用本项目明确配置的授权网关和分钟 K 线全推权限。设置 `ATI_XTQUANT_HOST` 和 `ATI_XTQUANT_PORT`。按交易日选择一只沪市、一只深市和一只北市成交样本，在授权网关仍有该日原生 5 分钟数据时运行标定。命令只读 ATI 数据库，沪深对照同日有成交的原生 BaoStock 5 分钟线，北市用全部 48 个连续窗口的 OHLC、股数和人民币成交额核对成功采集的不复权日线。命令只为可唯一匹配的市场生成口径。 [迅投行情接口](https://dict.thinktrader.net/nativeApi/xtdata.html)
+
+```sh
+python3 -m ati.data.xt_minute_calibration --date 2026-12-18
+python3 -m ati.data.minute_refresh refresh --provider xtquant --xt-contract /etc/ati/minute-xtquant-contract.json
+```
+
+检查标定输出中的样本、对照来源和匹配数量后，把 `contract` 对象保存到单独的 JSON 文件。也可根据供应商明确确认的网关契约填写相同结构，逐市场指定 `timestamp_label`（`start` 或 `end`）、`volume_unit`（`shares` 或 `lots100`）、`amount_unit`（`CNY`）及可追溯的 `evidence`。只查询有明确口径的市场，接口自身按实际接收时间落盘。手动导入与定时器都应使用同一份网关契约。Tushare 实时分钟仍可独立使用。
+
+可按需安装 `scripts/systemd/ati-minute-xtquant.service` 和 `ati-minute-xtquant.timer`，在 `/etc/ati/ati.env` 配置数据库，在共用的 `/etc/ati/xtquant.env` 配置授权网关及 `ATI_XTQUANT_MINUTE_CONTRACT`。服务使用 `/opt/ati/.venv-xt/bin/python`。定时器从上午开始收集原生 5 分钟棒，ATI 用同源连续窗口合成 15/60 分钟线。迅投入口须见到同股真实后继窗口才收录当前棒，午间最后一根等待下午首根，当日 15:00 最后一根由另有确证的分钟源或盘后历史回补覆盖。

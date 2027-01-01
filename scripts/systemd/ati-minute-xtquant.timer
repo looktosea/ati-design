@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh verified XtQuant five-minute bars during continuous trading
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 09:35..59:12 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 10:*:12 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 11:00..34:12 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 13,14:*:12 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 15:00..04:12 Asia/Shanghai
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

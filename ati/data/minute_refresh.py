@@ -19,6 +19,7 @@ from .asof import SHANGHAI, timestamp
 from .baostock_history import BaoStockHistoryClient, MinuteProviderError, SOURCE as BAOSTOCK_SOURCE, baostock_session_lock
 from .ingest import SECURITY_ID, _bar, _common
 from .snapshot import _identities
+from .xt_minutes import SOURCE as XT_SOURCE, XtMinuteClient, configured_gateway, load_contract
 
 PROVIDER_URL = "https://api.tushare.pro"
 SOURCE = "tushare:rt_min"
@@ -27,7 +28,9 @@ HISTORICAL_SOURCE = "tushare:stk_mins"
 FIELDS = ("ts_code", "time", "open", "high", "low", "close", "vol", "amount")
 EXCHANGES = ("SH", "SZ", "BJ")
 MINUTE_FRAMES = (5, 15, 60)
-STOP_CODES = {"MINUTE_PROVIDER_UNAUTHORIZED", "MINUTE_PROVIDER_RATE_LIMITED"}
+STOP_CODES = {"MINUTE_PROVIDER_UNAUTHORIZED", "MINUTE_PROVIDER_RATE_LIMITED", "XT_GATEWAY_NOT_CONFIGURED",
+              "XT_GATEWAY_CONFIG_INVALID", "XT_SDK_UNAVAILABLE", "XT_GATEWAY_CONNECTION_FAILED",
+              "XT_MINUTE_READ_FAILED", "XT_MINUTE_INVALID_RESPONSE"}
 TUSHARE_MAX_SYMBOLS = 300
 DEFAULT_LIVE_REQUESTS = 48
 MAX_RESPONSE_BYTES = 2_000_000
@@ -147,6 +150,8 @@ def _normalize(row, minutes, expected_end, receipt, source=SOURCE):
               "decision_cutoff": receipt.isoformat(), "open": row["open"], "high": row["high"],
               "low": row["low"], "close": row["close"], "volume_shares": volume,
               "turnover_cny": amount}
+    if source == XT_SOURCE:
+        record["source_contract"] = row["source_contract"]
     result = _bar(_common(record, receipt))
     if volume != int(volume) or (volume == 0) != (amount == 0):
         raise ValueError("unexpected shares/CNY quantity")
@@ -162,11 +167,11 @@ def _coverage(symbols, observed):
     return {market: {"requested": requested[market], "available": available[market]} for market in EXCHANGES}
 
 
-def _stored(conn, start, end, minutes):
+def _stored(conn, start, end, minutes, source=SOURCE):
     return {row[0] for row in conn.execute("""
         SELECT DISTINCT security_id FROM picker_bar
         WHERE source = ? AND timeframe = ? AND bar_start = ? AND bar_end = ? AND is_complete = 1
-    """, (SOURCE, f"{minutes}m", start, end))}
+    """, (source, f"{minutes}m", start, end))}
 
 
 def _store_batch(conn, rows):
@@ -223,7 +228,11 @@ def refresh_minutes(store, client, *, now=None, symbols=None, batch_size=TUSHARE
     if not 1 <= batch_size <= TUSHARE_MAX_SYMBOLS or not 1 <= max_requests <= 100 or not 0 < wall_seconds <= 60 or not 0 < request_timeout <= 20:
         raise ValueError("invalid minute refresh resource limits")
     now = timestamp(now if now is not None else datetime.now(timezone.utc))
-    windows = list(scheduled_windows(now))
+    source = getattr(client, "live_source", SOURCE)
+    live_frames = getattr(client, "live_frames", MINUTE_FRAMES)
+    live_markets = getattr(client, "live_markets", frozenset(EXCHANGES))
+    window_schedule = getattr(client, "live_windows", scheduled_windows)
+    windows = [(minutes, end) for minutes, end in window_schedule(now) if minutes in live_frames]
     calendar = store.conn.execute("SELECT is_trading_day FROM trading_calendar WHERE trade_date=?",
                                   (now.astimezone(SHANGHAI).date().isoformat(),)).fetchone()
     if not windows or calendar is None or not calendar[0]:
@@ -242,8 +251,8 @@ def refresh_minutes(store, client, *, now=None, symbols=None, batch_size=TUSHARE
     for minutes, end in windows:
         end_iso = timestamp(end).isoformat()
         start_iso = timestamp(end - timedelta(minutes=minutes)).isoformat()
-        available = _stored(store.conn, start_iso, end_iso, minutes) & scope
-        missing = sorted(scope - available)
+        available = _stored(store.conn, start_iso, end_iso, minutes, source) & scope
+        missing = sorted(sid for sid in scope - available if sid[-2:] in live_markets)
         accepted, rejected = 0, 0
         for batch in _market_batches(missing, batch_size):
             left = deadline - monotonic()
@@ -263,7 +272,7 @@ def refresh_minutes(store, client, *, now=None, symbols=None, batch_size=TUSHARE
                     rejected += 1
                     continue
                 try:
-                    normalized = _normalize(row, minutes, end, receipt)
+                    normalized = _normalize(row, minutes, end, receipt, source)
                 except (KeyError, TypeError, ValueError, OverflowError):
                     rejected += 1
                     continue
@@ -282,7 +291,7 @@ def refresh_minutes(store, client, *, now=None, symbols=None, batch_size=TUSHARE
     complete = all(window["missing_symbols"] == 0 for window in output)
     has_data = any(window["missing_symbols"] < len(scope) for window in output)
     status = "SUCCESS" if complete else "PARTIAL" if has_data else "BLOCKED"
-    return {"status": status, "source": SOURCE, "requests": requests, "errors": dict(errors),
+    return {"status": status, "source": source, "requests": requests, "errors": dict(errors),
             "windows": output}
 
 
@@ -297,12 +306,14 @@ def probe_minutes(client, *, symbols, minutes, end, cutoff, now=None):
     local = end.astimezone(SHANGHAI)
     start = local - timedelta(minutes=minutes)
     sessions = ((time(9, 30), time(11, 30)), (time(13), time(15)))
-    if (not end <= now or not end <= cutoff < end + timedelta(minutes=5)
+    cutoff_local = cutoff.astimezone(SHANGHAI)
+    if (not end <= now or not end <= cutoff <= end + timedelta(minutes=minutes)
+            or cutoff_local.date() != local.date()
             or local.second or local.microsecond
-            or not any(begin <= start.time() < local.time() <= finish
+            or not any(begin <= start.time() < local.time() <= cutoff_local.time() <= finish
                        and (start.hour * 60 + start.minute - begin.hour * 60 - begin.minute) % minutes == 0
                        for begin, finish in sessions)):
-        raise ValueError("probe requires a completed aligned window and a cutoff within five minutes of its end")
+        raise ValueError("probe requires a completed aligned window and a same-session cutoff within one bar interval of its end")
     result = {"source": SOURCE, "timeframe": f"{minutes}m", "bar_end": end.isoformat(),
               "acceptance_cutoff": cutoff.isoformat(), "requested": symbols}
     try:
@@ -438,10 +449,10 @@ def prune_minutes(store, *, now=None, tail_days=10, hourly_days=60, limit=5000):
         def delete():
             return store.conn.execute("""
                 DELETE FROM picker_bar WHERE rowid IN (
-                    SELECT rowid FROM picker_bar WHERE timeframe = ? AND bar_start < ? AND source IN (?, ?, ?, ?)
+                    SELECT rowid FROM picker_bar WHERE timeframe = ? AND bar_start < ? AND source IN (?, ?, ?, ?, ?)
                     ORDER BY bar_start LIMIT ?
                 )
-            """, (f"{frame}m", cutoff, SOURCE, HISTORICAL_SOURCE, BAOSTOCK_SOURCE, BAOSTOCK_ROLLUP_SOURCE, limit)).rowcount
+            """, (f"{frame}m", cutoff, SOURCE, HISTORICAL_SOURCE, BAOSTOCK_SOURCE, BAOSTOCK_ROLLUP_SOURCE, XT_SOURCE, limit)).rowcount
         removed[f"{frame}m"] = store.write(delete)
     return {"status": "SUCCESS", "removed": removed}
 
@@ -518,6 +529,9 @@ def main():
         command.add_argument("--symbols", help="comma-separated qualified codes; defaults to ATI's equity universe")
     live.add_argument("--max-requests", type=int, default=DEFAULT_LIVE_REQUESTS)
     history.add_argument("--max-requests", type=int, default=24)
+    live.add_argument("--provider", choices=("tushare", "xtquant"), default="tushare")
+    live.add_argument("--xt-contract", default=os.environ.get("ATI_XTQUANT_MINUTE_CONTRACT"),
+                      help="path to gateway-bound, verified market contracts")
     live.add_argument("--prune", action="store_true", help="remove expired collector rows in bounded batches")
     history.add_argument("--provider", choices=("tushare", "baostock"), default="tushare")
     history.add_argument("--start", required=True, type=date.fromisoformat)
@@ -529,7 +543,7 @@ def main():
     prune.add_argument("--hourly-days", type=int, default=60)
     args = parser.parse_args()
     token = os.environ.get("TUSHARE_TOKEN", "").strip()
-    if (args.command in {"probe", "refresh"} or args.command == "backfill" and args.provider == "tushare") and not token:
+    if (args.command == "probe" or args.command in {"refresh", "backfill"} and args.provider == "tushare") and not token:
         print(json.dumps({"status": "BLOCKED", "reason": "TUSHARE_TOKEN_MISSING"}))
         return 1
     if args.command == "probe":
@@ -540,6 +554,17 @@ def main():
             probe.error(str(exc))
         print(json.dumps(result))
         return int(result["status"] != "SUCCESS")
+    client = None
+    if args.command == "refresh":
+        if args.provider == "xtquant":
+            gateway = configured_gateway()
+            try:
+                client = XtMinuteClient(load_contract(args.xt_contract, gateway), gateway)
+            except MinuteProviderError as exc:
+                print(json.dumps({"status": "BLOCKED", "reason": exc.code}))
+                return 1
+        else:
+            client = TushareMinuteClient(token)
     settings = load_settings()
     with closing(Store(settings.database_url)) as store:
         store.migrate()
@@ -548,7 +573,7 @@ def main():
         else:
             symbols = args.symbols.split(",") if args.symbols else None
             if args.command == "refresh":
-                result = refresh_minutes(store, TushareMinuteClient(token), symbols=symbols,
+                result = refresh_minutes(store, client, symbols=symbols,
                                          max_requests=args.max_requests)
                 if args.prune and minute_pruning_available(store):
                     result["retention"] = prune_minutes(store)["removed"]

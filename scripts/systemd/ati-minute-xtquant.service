@@ -1,0 +1,18 @@
+[Unit]
+Description=ATI native five-minute bars from its authorized XtQuant gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ati
+Group=ati
+WorkingDirectory=/opt/ati
+EnvironmentFile=/etc/ati/ati.env
+EnvironmentFile=/etc/ati/xtquant.env
+ExecStart=/opt/ati/.venv-xt/bin/python -m ati.data.minute_refresh refresh --provider xtquant --prune
+TimeoutStartSec=50s
+Nice=10
+MemoryMax=192M
+NoNewPrivileges=yes
+PrivateTmp=yes
