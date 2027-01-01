@@ -13,6 +13,7 @@ from .asof import SHANGHAI, complete_bars, eligible, timestamp
 from .bse_reference import load_references
 from .intraday_collector import DEFAULT_BENCHMARK, quote_point
 from .sse_risk import load_exchange_risk
+from .xt_equity import load_equity_evidence
 
 MINIMUM_DAILY_HISTORY = 250
 MINIMUM_COVERAGE = .95
@@ -90,12 +91,19 @@ def _recent_points(conn, cutoff):
                 target[row[id_col]].setdefault(point["event_time"], point)
                 sources.add(row["source_batch_id"])
     rows = conn.execute("""
-        SELECT * FROM picker_quote WHERE event_time >= ? AND event_time <= ?
-        ORDER BY event_time, received_at, source
+        SELECT q.*, b.batch_id AS visible_batch_id
+        FROM picker_quote q
+        LEFT JOIN source_batch b ON b.batch_id = json_extract(q.payload_json, '$.source_batch_id')
+            AND b.status = 'SUCCESS' AND b.source_name = q.source
+            AND julianday(b.received_at) <= julianday(q.received_at)
+        WHERE q.event_time >= ? AND q.event_time <= ?
+        ORDER BY q.event_time, q.received_at, q.source
     """, (start_utc, cutoff.isoformat()))
     for row in rows:
         quote = json.loads(row["payload_json"])
-        if eligible(quote, cutoff):
+        if eligible(quote, cutoff) and (not quote.get("source_batch_id") or row["visible_batch_id"]):
+            if row["visible_batch_id"]:
+                sources.add(row["visible_batch_id"])
             target = points["INDEX" if quote.get("kind") == "INDEX" else "STOCK"]
             target[row["security_id"]][quote["event_time"]] = quote
     verified = [(meta["event"], capture_id, meta["symbols"]) for capture_id, meta in capture_meta.items()
@@ -331,7 +339,7 @@ def _quote_since_reference(quote, reference, day):
     return is_newer and event <= received and event.astimezone(SHANGHAI).date() == day
 
 
-def _risk_inputs(identity, quote, day, official=None, reference=None):
+def _risk_inputs(identity, quote, day, official=None, reference=None, xt_state=None, xt_band=None):
     values = {}
     observed_today = timestamp(identity["valid_from"]).astimezone(SHANGHAI).date() == day
     for key in ("trade_status", "risk_status", "is_st"):
@@ -339,6 +347,8 @@ def _risk_inputs(identity, quote, day, official=None, reference=None):
         if value is None and (observed_today or key in {"risk_status", "is_st"}):
             value = identity.get(key)
         values[key] = value
+    if xt_state and values["trade_status"] != "SUSPENDED":
+        values["trade_status"] = xt_state["trade_status"]
     if official:
         if official.get("trade_status") == "SUSPENDED":
             values["trade_status"] = "SUSPENDED"
@@ -352,8 +362,10 @@ def _risk_inputs(identity, quote, day, official=None, reference=None):
     if (reference_pair or explicit_unrestricted) and not (
             quoted_pair and _quote_since_reference(quote, reference, day)):
         limits = reference_pair
+    elif quoted_pair:
+        limits = quoted_pair
     else:
-        limits = quoted_pair or (_limit_pair(identity) if observed_today else None)
+        limits = _limit_pair(xt_band or {}) or (_limit_pair(identity) if observed_today else None)
     lower, upper = limits or (None, None)
     values.update(limit_down=lower, limit_up=upper)
     return values
@@ -366,10 +378,12 @@ def _industry_id(sid, identity, memberships, industry_points):
     )
 
 
-def _context_coverage(identities, quotes, memberships, index_points, market, day, cutoff, official_risks, references):
+def _context_coverage(identities, quotes, memberships, index_points, market, day, cutoff,
+                      official_risks, references, xt_states, xt_bands):
     trade_status = limit_prices = risk_reviews = industry_links = industry_quotes = 0
     for sid, identity in identities.items():
-        values = _risk_inputs(identity, quotes.get(sid, {}), day, official_risks.get(sid), references.get(sid))
+        values = _risk_inputs(identity, quotes.get(sid, {}), day, official_risks.get(sid), references.get(sid),
+                              xt_states.get(sid), xt_bands.get(sid))
         if values["trade_status"] not in (None, "", "UNKNOWN") and values["is_st"] in (True, False):
             trade_status += 1
         lower, upper = values["limit_down"], values["limit_up"]
@@ -403,6 +417,8 @@ def _context_coverage(identities, quotes, memberships, index_points, market, day
         "trade_status_count": trade_status,
         "limit_prices_count": limit_prices,
         "risk_review_count": risk_reviews,
+        "xt_equity_state_count": sum(sid in xt_states for sid in identities),
+        "xt_equity_limit_count": sum(sid in xt_bands for sid in identities),
         "official_exchange_risk_count": sum(sid in official_risks for sid in identities),
         "official_bse_limit_count": sum(
             sid in identities and _limit_pair(row) is not None
@@ -418,7 +434,8 @@ def _context_coverage(identities, quotes, memberships, index_points, market, day
 
 class SecurityInputs:
     """Stream one security's history at a time, retaining shared industry series only."""
-    def __init__(self, conn, cutoff, identities, memberships, points, sessions, official_risks=None, references=None):
+    def __init__(self, conn, cutoff, identities, memberships, points, sessions, official_risks=None, references=None,
+                 xt_states=None, xt_bands=None):
         self.conn = conn
         self.cutoff = cutoff
         self.day = cutoff.astimezone(SHANGHAI).date()
@@ -428,6 +445,8 @@ class SecurityInputs:
         self.sessions = sessions
         self.official_risks = official_risks or {}
         self.references = references or {}
+        self.xt_states = xt_states or {}
+        self.xt_bands = xt_bands or {}
 
     def __len__(self):
         return len(self.identities)
@@ -444,7 +463,8 @@ class SecurityInputs:
                 sectors[industry_id] = _bars(self.conn, industry_id, self.day, self.cutoff, is_index=True)
             sector = sectors.get(industry_id, {})
             history = _bars(self.conn, sid, self.day, self.cutoff)
-            risk = _risk_inputs(identity, quote, self.day, self.official_risks.get(sid), self.references.get(sid))
+            risk = _risk_inputs(identity, quote, self.day, self.official_risks.get(sid), self.references.get(sid),
+                                self.xt_states.get(sid), self.xt_bands.get(sid))
             identity = {**identity, **risk}
             for key, value in risk.items():
                 if value is None:
@@ -539,7 +559,8 @@ def build_snapshot(store, decision_cutoff, *, mode="REPLAY", scope_id=None):
     batch_ids.update(membership_sources)
     official_risks, risk_sources = load_exchange_risk(conn, cutoff)
     references, reference_sources = load_references(conn, cutoff)
-    batch_ids.update(risk_sources | reference_sources)
+    xt_states, xt_bands, xt_sources = load_equity_evidence(conn, cutoff)
+    batch_ids.update(risk_sources | reference_sources | xt_sources)
     batch_ids.update(row["source_batch_id"] for row in identities.values() if row.get("source_batch_id"))
     calendar = conn.execute("""
         SELECT c.trade_date, c.source_batch_id FROM trading_calendar c
@@ -590,8 +611,8 @@ def build_snapshot(store, decision_cutoff, *, mode="REPLAY", scope_id=None):
                "fresh_quote_count": len(current_quotes), "daily_ready_count": history_ready,
                "minimum_daily_sessions": MINIMUM_DAILY_HISTORY, "minimum_coverage": MINIMUM_COVERAGE,
                **_context_coverage(identities, current_quotes, memberships, points["INDEX"], market,
-                                   local_day, cutoff, official_risks, references)}
+                                   local_day, cutoff, official_risks, references, xt_states, xt_bands)}
     return {"decision_cutoff": cutoff.isoformat(), "mode": mode, "scope_id": explicit_scope,
             "universe_scope": explicit_scope, "quality": quality, "source_batch_ids": sorted(batch_ids),
             "market": market, "securities": SecurityInputs(conn, cutoff, identities, memberships, points, sessions,
-                                         official_risks, references)}
+                                         official_risks, references, xt_states, xt_bands)}

@@ -1,0 +1,14 @@
+[Unit]
+Description=ATI authorized XtQuant equity phase capture
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ati
+WorkingDirectory=/opt/ati
+EnvironmentFile=/etc/ati/ati.env
+EnvironmentFile=/etc/ati/xtquant.env
+ExecStart=/opt/ati/.venv-xt/bin/python -m ati.data.xt_equity
+SuccessExitStatus=3 4
+TimeoutStartSec=45s

@@ -1,0 +1,10 @@
+[Unit]
+Description=Capture authorized equity phases before ATI tail cutoffs
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 14:29..49/5:20 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

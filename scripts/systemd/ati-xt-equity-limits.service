@@ -1,0 +1,14 @@
+[Unit]
+Description=ATI authorized XtQuant equity price bands
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ati
+WorkingDirectory=/opt/ati
+EnvironmentFile=/etc/ati/ati.env
+EnvironmentFile=/etc/ati/xtquant.env
+ExecStart=/opt/ati/.venv-xt/bin/python -m ati.data.xt_equity --limits-only
+SuccessExitStatus=3 4
+TimeoutStartSec=10min

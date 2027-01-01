@@ -1,0 +1,10 @@
+[Unit]
+Description=Capture dated authorized equity price bands for ATI
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 10:10:00 Asia/Shanghai
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target
