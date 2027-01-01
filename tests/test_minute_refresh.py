@@ -5,12 +5,13 @@ import json
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
+from urllib.error import HTTPError
 
 from ati.data.asof import eligible, timestamp
 from ati.data.baostock_history import BaoStockHistoryClient, FIELDS as BAO_FIELDS
 from ati.data.minute_refresh import (
     FIELDS, HISTORICAL_SOURCE, MinuteProviderError, TushareMinuteClient,
-    backfill_minutes, prune_minutes, refresh_minutes,
+    backfill_minutes, probe_minutes, prune_minutes, refresh_minutes,
 )
 from ati.db.store import Store
 
@@ -68,6 +69,46 @@ class MinuteTests(TestCase):
         self.assertEqual(timestamp(row["bar_end"]), LIVE - timedelta(minutes=1))
         self.assertFalse(eligible(row, LIVE - timedelta(seconds=1)))
         self.assertTrue(eligible(row, LIVE))
+
+    def test_probe_checks_each_market_strict_cutoff_and_units_without_writes(self):
+        end = LIVE - timedelta(minutes=1)
+        feed = Feed()
+        feed.closed_bars = lambda *args: ([
+            detail(SYMBOLS[0]), detail(SYMBOLS[1], "2026-12-18 14:20:00"),
+            detail(SYMBOLS[2], amount=99),
+        ], LIVE)
+        result = probe_minutes(feed, symbols=SYMBOLS, minutes=5, end=end, cutoff=LIVE, now=LIVE)
+        self.assertEqual(result["status"], "PARTIAL")
+        self.assertEqual(result["latency_seconds"], 60)
+        self.assertEqual(result["coverage"]["SZ"], {"requested": 1, "valid": 1, "on_time": 1})
+        self.assertEqual(result["coverage"]["BJ"], {"requested": 1, "valid": 0, "on_time": 0})
+        self.assertTrue(result["observations"][SYMBOLS[0]]["on_time"])
+        self.assertFalse(result["observations"][SYMBOLS[1]]["expected_bar_valid"])
+        self.assertFalse(result["observations"][SYMBOLS[2]]["expected_bar_valid"])
+        late = probe_minutes(feed, symbols=SYMBOLS, minutes=5, end=end,
+                             cutoff=LIVE - timedelta(seconds=1), now=LIVE)
+        self.assertEqual(late["status"], "BLOCKED")
+        self.assertTrue(late["observations"][SYMBOLS[0]]["expected_bar_valid"])
+        self.assertFalse(late["observations"][SYMBOLS[0]]["on_time"])
+        self.assertEqual(self.records(), [])
+
+    def test_live_requests_observe_300_symbol_provider_limit(self):
+        feed = Feed()
+        symbols = [f"{code:06d}.SZ" for code in range(301)]
+        result = refresh_minutes(self.store, feed, now=LIVE, symbols=symbols)
+        self.assertEqual(result["status"], "SUCCESS")
+        self.assertEqual([len(call) for call in feed.calls], [300, 1])
+        with self.assertRaisesRegex(ValueError, "300 symbols"):
+            TushareMinuteClient("secret").closed_bars(symbols, 5, 1)
+
+    def test_rate_limit_stops_live_batches_for_all_frames(self):
+        def transport(request, timeout):
+            raise HTTPError(request.full_url, 429, "private text", {}, BytesIO())
+        result = refresh_minutes(self.store, TushareMinuteClient("secret", transport), now=LIVE.replace(minute=30),
+                                 symbols=SYMBOLS, batch_size=1)
+        self.assertEqual(result["requests"], 1)
+        self.assertEqual(result["errors"], {"MINUTE_PROVIDER_RATE_LIMITED": 1})
+        self.assertEqual(len(result["windows"]), 2)
 
     def test_invalid_turnover_units_and_false_sessions_cannot_create_bars(self):
         feed = Feed()

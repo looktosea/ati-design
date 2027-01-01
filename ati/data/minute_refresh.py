@@ -27,6 +27,9 @@ HISTORICAL_SOURCE = "tushare:stk_mins"
 FIELDS = ("ts_code", "time", "open", "high", "low", "close", "vol", "amount")
 EXCHANGES = ("SH", "SZ", "BJ")
 MINUTE_FRAMES = (5, 15, 60)
+STOP_CODES = {"MINUTE_PROVIDER_UNAUTHORIZED", "MINUTE_PROVIDER_RATE_LIMITED"}
+TUSHARE_MAX_SYMBOLS = 300
+DEFAULT_LIVE_REQUESTS = 48
 MAX_RESPONSE_BYTES = 2_000_000
 DEFAULT_MINIMUM_FREE_MIB = 512
 PRUNE_RESERVE_MIB = 256
@@ -42,6 +45,8 @@ class TushareMinuteClient:
         self._transport = transport
 
     def closed_bars(self, symbols, minutes, timeout):
+        if not 1 <= len(symbols) <= TUSHARE_MAX_SYMBOLS:
+            raise ValueError("Tushare rt_min supports at most 300 symbols per request")
         return self._query("rt_min", {"ts_code": ",".join(symbols), "freq": f"{minutes}MIN"},
                            FIELDS, timeout, 1000)
 
@@ -63,7 +68,14 @@ class TushareMinuteClient:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
                 received = datetime.now(timezone.utc)
         except HTTPError as exc:
-            code = "MINUTE_PROVIDER_UNAUTHORIZED" if exc.code in {401, 403} else "MINUTE_PROVIDER_HTTP_ERROR"
+            status = exc.code
+            exc.close()
+            if status in {401, 403}:
+                code = "MINUTE_PROVIDER_UNAUTHORIZED"
+            elif status == 429:
+                code = "MINUTE_PROVIDER_RATE_LIMITED"
+            else:
+                code = "MINUTE_PROVIDER_HTTP_ERROR"
             raise MinuteProviderError(code) from None
         except (URLError, TimeoutError, OSError):
             raise MinuteProviderError("MINUTE_PROVIDER_UNAVAILABLE") from None
@@ -204,10 +216,11 @@ def _market_batches(symbols, size):
         yield from (batch for batch in round_of_batches if batch)
 
 
-def refresh_minutes(store, client, *, now=None, symbols=None, batch_size=800, max_requests=24,
+def refresh_minutes(store, client, *, now=None, symbols=None, batch_size=TUSHARE_MAX_SYMBOLS,
+                    max_requests=DEFAULT_LIVE_REQUESTS,
                     wall_seconds=35, request_timeout=5):
     """Fetch today's latest closed intervals and resume missing symbols from SQLite."""
-    if not 1 <= batch_size <= 1000 or not 1 <= max_requests <= 100 or not 0 < wall_seconds <= 60 or not 0 < request_timeout <= 20:
+    if not 1 <= batch_size <= TUSHARE_MAX_SYMBOLS or not 1 <= max_requests <= 100 or not 0 < wall_seconds <= 60 or not 0 < request_timeout <= 20:
         raise ValueError("invalid minute refresh resource limits")
     now = timestamp(now if now is not None else datetime.now(timezone.utc))
     windows = list(scheduled_windows(now))
@@ -225,7 +238,7 @@ def refresh_minutes(store, client, *, now=None, symbols=None, batch_size=800, ma
     requests = 0
     output = []
     errors = Counter()
-    denied = False
+    stop = False
     for minutes, end in windows:
         end_iso = timestamp(end).isoformat()
         start_iso = timestamp(end - timedelta(minutes=minutes)).isoformat()
@@ -234,14 +247,14 @@ def refresh_minutes(store, client, *, now=None, symbols=None, batch_size=800, ma
         accepted, rejected = 0, 0
         for batch in _market_batches(missing, batch_size):
             left = deadline - monotonic()
-            if denied or requests >= max_requests or left <= 0:
+            if stop or requests >= max_requests or left <= 0:
                 break
             requests += 1
             try:
                 rows, receipt = client.closed_bars(batch, minutes, min(request_timeout, left))
             except MinuteProviderError as exc:
                 errors[exc.code] += 1
-                denied = exc.code == "MINUTE_PROVIDER_UNAUTHORIZED"
+                stop = exc.code in STOP_CODES
                 continue
             by_symbol, conflicts = {}, set()
             requested = set(batch)
@@ -271,6 +284,64 @@ def refresh_minutes(store, client, *, now=None, symbols=None, batch_size=800, ma
     status = "SUCCESS" if complete else "PARTIAL" if has_data else "BLOCKED"
     return {"status": status, "source": SOURCE, "requests": requests, "errors": dict(errors),
             "windows": output}
+
+
+def probe_minutes(client, *, symbols, minutes, end, cutoff, now=None):
+    """Validate one provider response against an explicit minute deadline without writing."""
+    end, cutoff = timestamp(end), timestamp(cutoff)
+    now = timestamp(now if now is not None else datetime.now(timezone.utc))
+    if (minutes not in MINUTE_FRAMES or not 1 <= len(symbols) <= 10
+            or len(set(symbols)) != len(symbols)
+            or any(not SECURITY_ID.fullmatch(sid) or sid[-2:] not in EXCHANGES for sid in symbols)):
+        raise ValueError("probe requires 1–10 unique qualified SH, SZ or BJ equity codes")
+    local = end.astimezone(SHANGHAI)
+    start = local - timedelta(minutes=minutes)
+    sessions = ((time(9, 30), time(11, 30)), (time(13), time(15)))
+    if (not end <= now or not end <= cutoff < end + timedelta(minutes=5)
+            or local.second or local.microsecond
+            or not any(begin <= start.time() < local.time() <= finish
+                       and (start.hour * 60 + start.minute - begin.hour * 60 - begin.minute) % minutes == 0
+                       for begin, finish in sessions)):
+        raise ValueError("probe requires a completed aligned window and a cutoff within five minutes of its end")
+    result = {"source": SOURCE, "timeframe": f"{minutes}m", "bar_end": end.isoformat(),
+              "acceptance_cutoff": cutoff.isoformat(), "requested": symbols}
+    try:
+        rows, receipt = client.closed_bars(symbols, minutes, 5)
+    except MinuteProviderError as exc:
+        return {**result, "status": "BLOCKED", "reason": exc.code}
+    receipt = timestamp(receipt)
+    observed, verified, conflicts = {}, {}, set()
+    for row in rows:
+        sid = row.get("ts_code")
+        if sid not in symbols:
+            continue
+        try:
+            actual = timestamp(_bar_end(row))
+            if sid not in observed or actual > observed[sid]:
+                observed[sid] = actual
+            if actual != end:
+                continue
+            bar = _normalize(row, minutes, end, receipt)
+            if sid in verified and verified[sid] != bar:
+                conflicts.add(sid)
+            verified[sid] = bar
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    valid = set(verified) - conflicts
+    on_time = valid if receipt <= cutoff else set()
+    coverage = _coverage(symbols, on_time)
+    valid_by_market = Counter(sid[-2:] for sid in valid)
+    for market, counts in coverage.items():
+        counts["valid"] = valid_by_market[market]
+        counts["on_time"] = counts.pop("available")
+    return {**result, "status": "SUCCESS" if len(on_time) == len(symbols) else "PARTIAL" if on_time else "BLOCKED",
+            "received_at": receipt.isoformat(), "latency_seconds": (receipt - end).total_seconds(),
+            "coverage": coverage, "observations": {
+                sid: {"latest_bar_end": observed[sid].isoformat() if sid in observed else None,
+                      "expected_bar_valid": sid in valid,
+                      "on_time": sid in on_time}
+                for sid in symbols
+            }}
 
 
 def backfill_minutes(store, client, *, start, end, minutes=60, symbols=None, start_after=None,
@@ -306,7 +377,7 @@ def backfill_minutes(store, client, *, start, end, minutes=60, symbols=None, sta
             rows, receipt = client.historical_bars(sid, minutes, start, end, min(5, left))
         except MinuteProviderError as exc:
             failures[sid] = exc.code
-            if (exc.code == "MINUTE_PROVIDER_UNAUTHORIZED" or exc.code.startswith("BAOSTOCK_LOGIN_")
+            if (exc.code in STOP_CODES or exc.code.startswith("BAOSTOCK_LOGIN_")
                     or exc.code.endswith(("_10001011", "_10002006", "_10002007", "_10002008"))):
                 break
             cursor = sid
@@ -438,9 +509,15 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     live = commands.add_parser("refresh")
     history = commands.add_parser("backfill")
+    probe = commands.add_parser("probe", help="read-only rt_min acceptance probe, no database needed")
+    probe.add_argument("--symbols", default="600000.SH,000001.SZ,920163.BJ")
+    probe.add_argument("--minutes", type=int, required=True, choices=MINUTE_FRAMES)
+    probe.add_argument("--bar-end", type=datetime.fromisoformat, required=True)
+    probe.add_argument("--cutoff", type=datetime.fromisoformat, required=True)
     for command in (live, history):
         command.add_argument("--symbols", help="comma-separated qualified codes; defaults to ATI's equity universe")
-        command.add_argument("--max-requests", type=int, default=24)
+    live.add_argument("--max-requests", type=int, default=DEFAULT_LIVE_REQUESTS)
+    history.add_argument("--max-requests", type=int, default=24)
     live.add_argument("--prune", action="store_true", help="remove expired collector rows in bounded batches")
     history.add_argument("--provider", choices=("tushare", "baostock"), default="tushare")
     history.add_argument("--start", required=True, type=date.fromisoformat)
@@ -452,9 +529,17 @@ def main():
     prune.add_argument("--hourly-days", type=int, default=60)
     args = parser.parse_args()
     token = os.environ.get("TUSHARE_TOKEN", "").strip()
-    if (args.command == "refresh" or args.command == "backfill" and args.provider == "tushare") and not token:
+    if (args.command in {"probe", "refresh"} or args.command == "backfill" and args.provider == "tushare") and not token:
         print(json.dumps({"status": "BLOCKED", "reason": "TUSHARE_TOKEN_MISSING"}))
         return 1
+    if args.command == "probe":
+        try:
+            result = probe_minutes(TushareMinuteClient(token), symbols=args.symbols.split(","),
+                                   minutes=args.minutes, end=args.bar_end, cutoff=args.cutoff)
+        except ValueError as exc:
+            probe.error(str(exc))
+        print(json.dumps(result))
+        return int(result["status"] != "SUCCESS")
     settings = load_settings()
     with closing(Store(settings.database_url)) as store:
         store.migrate()
