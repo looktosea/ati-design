@@ -1,0 +1,14 @@
+[Unit]
+Description=ATI authorized XtQuant CSI All Share intraday quote
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ati
+WorkingDirectory=/opt/ati
+EnvironmentFile=/etc/ati/ati.env
+EnvironmentFile=/etc/ati/xtquant.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/ati/.venv-xt/bin/python -m ati.data.benchmark_live
+TimeoutStartSec=45s

@@ -108,3 +108,14 @@ python3 -m ati ui --demo
 工作台使用「今日推荐」和「观察库」两个页面。新发布记录按轮保存状态、版本和入选证券。历史基线数据的维护和备份仍可通过 CLI 执行。
 
 生产定时器调用 `python3 -m ati schedule` 采集盘中报价并执行四策略。行情源缺少的分钟线、涨跌停价和交易状态可以通过 `picker-ingest` 导入。字段、时间口径和命令示例见[四策略行情输入](docs/picker-inputs.md)。
+
+### 中证全指盘中行情
+
+有授权迅投 XtQuant 行情网关的环境可设置 `ATI_XTQUANT_HOST`、`ATI_XTQUANT_PORT` 并安装该网关支持的官方 SDK。在交易时段运行以下预检，确认网关返回中证全指 `000985.SH` 的新鲜报价。预检不写入数据库。 [迅投指数数据接口](https://dict.thinktrader.net/dictionary/indexes.html)
+
+```bash
+python3 -m ati.data.benchmark_live --preflight
+python3 -m ati.data.benchmark_live
+```
+
+采集使用指数报价原生时间和 ATI 实际接收时间。网关不可达、合约身份不符或行情超过 60 秒时保留阻断状态。定时模板为 `scripts/systemd/ati-benchmark-live.{service,timer}`，使用已授权网关的环境文件，在股票采集截点并行运行。日线仍由 `csi-history` 保存。
