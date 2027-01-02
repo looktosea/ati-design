@@ -38,10 +38,7 @@ def _calendar(client, store, lower, upper):
     if any(not lower <= day <= upper or day.weekday() >= 5 for day in days):
         raise ValueError("Fuyao calendar returned out-of-range trading dates")
     batch_id = store.insert_source_batch(batch, {"calendar_start": lower.isoformat(), "calendar_end": upper.isoformat()})
-    # Keep the already-known version so refreshing today does not erase past calendar visibility.
-    values = [(day.isoformat(), batch_id) for day in days]
-    store.write(lambda: store.conn.executemany(
-        "INSERT OR IGNORE INTO trading_calendar VALUES (?,1,NULL,?)", values))
+    store.insert_calendar_rows([day.isoformat() for day in days], batch_id)
     return days
 
 

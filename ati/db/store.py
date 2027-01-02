@@ -119,12 +119,32 @@ class Store:
                 "INSERT OR REPLACE INTO security_master_snapshot VALUES (?,?,?,?,?,?,?,?,?,?)", values))
 
     def insert_calendar_rows(self, rows, batch_id):
+        values = []
         for row in rows:
-            if isinstance(row, str): date, is_day, session = row, 1, None
-            else: date = str(row.get("trade_date") or row.get("date")); is_day = int(row.get("is_trading_day", row.get("is_open", True))); session = row.get("session")
-            date = _calendar_date(date)
-            self.conn.execute("INSERT OR REPLACE INTO trading_calendar VALUES (?,?,?,?)", (date,is_day,session,batch_id))
-        self.conn.commit()
+            if isinstance(row, str):
+                day, is_day, session = row, 1, None
+            else:
+                day = row.get("trade_date") or row.get("date") or row.get("date_ms")
+                is_day = int(row.get("is_trading_day", row.get("is_open", True)))
+                session = row.get("session")
+            values.append((_calendar_date(day), is_day, session, batch_id))
+        if values:
+            # A repeated calendar observation must not move a known day's visibility.
+            # Only replace a sourced row when later evidence explicitly changes it.
+            self.write(lambda: self.conn.executemany("""
+                INSERT INTO trading_calendar VALUES (?,?,?,?)
+                ON CONFLICT(trade_date) DO UPDATE SET
+                    is_trading_day=excluded.is_trading_day,
+                    session=CASE WHEN excluded.is_trading_day<>trading_calendar.is_trading_day
+                                 THEN excluded.session ELSE coalesce(excluded.session,trading_calendar.session) END,
+                    source_batch_id=excluded.source_batch_id
+                WHERE (excluded.is_trading_day<>trading_calendar.is_trading_day OR
+                       (excluded.session IS NOT NULL AND excluded.session IS NOT trading_calendar.session))
+                  AND (trading_calendar.source_batch_id IS NULL OR
+                       (SELECT julianday(received_at) FROM source_batch WHERE batch_id=excluded.source_batch_id) >
+                       (SELECT julianday(received_at) FROM source_batch WHERE batch_id=trading_calendar.source_batch_id))
+            """, values))
+
     def insert_snapshot_rows(self, rows, batch_id, as_of=None):
         as_of = as_of or datetime.now(timezone.utc).isoformat(); count = 0
         for row in rows:

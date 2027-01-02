@@ -94,6 +94,36 @@ class CoreTests(unittest.TestCase):
         after=compute_daily_factors(q['security_id'],rows+[{'trade_date':'2026-11-13','open':1000,'high':1001,'low':999,'close':1000}],q,'2026-11-12T06:00:00+00:00')[0]
         self.assertEqual(before['raw_value'],after['raw_value'])
 
+    def test_calendar_refresh_preserves_first_visibility_and_allows_new_changes(self):
+        from ati.adapters.fuyao import RawBatch
+        with tempfile.TemporaryDirectory() as path:
+            store = Store("sqlite:///" + str(Path(path) / "ati.db"))
+            self.addCleanup(store.close)
+            store.migrate(MIGRATIONS)
+            base = datetime(2026, 12, 30, 6, tzinfo=timezone.utc)
+            for offset, batch_id in ((0, "first"), (1, "repeat"), (2, "correction")):
+                receipt = base + timedelta(days=offset)
+                store.insert_source_batch(RawBatch(batch_id, "test", "/calendar", None,
+                                                   receipt, receipt, "SUCCESS", batch_id, "none", 1, receipt))
+            day = "2026-12-31"
+            def stored():
+                return tuple(store.conn.execute(
+                    "SELECT is_trading_day,session,source_batch_id FROM trading_calendar WHERE trade_date=?",
+                    (day,)).fetchone())
+
+            store.insert_calendar_rows([{"date": "20261231", "session": "regular"}], "first")
+            store.insert_calendar_rows([day], "repeat")
+            store.insert_calendar_rows([{"date": day, "session": "regular"}], "repeat")
+            self.assertEqual(stored(), (1, "regular", "first"))
+            visible = store.conn.execute("""
+                SELECT c.is_trading_day FROM trading_calendar c JOIN source_batch b ON b.batch_id=c.source_batch_id
+                WHERE c.trade_date=? AND julianday(b.received_at)<=julianday(?)
+            """, (day, (base + timedelta(hours=20)).isoformat())).fetchone()
+            self.assertEqual(visible[0], 1)
+            store.insert_calendar_rows([{"date": day, "is_trading_day": False}], "correction")
+            store.insert_calendar_rows([day], "repeat")
+            self.assertEqual(stored(), (0, None, "correction"))
+
     def test_cutoff_selection_normalizes_timezone_offsets(self):
         s=self.store(); now=datetime(2026,11,12,6,50,tzinfo=timezone.utc)
         from ati.adapters.fuyao import RawBatch
